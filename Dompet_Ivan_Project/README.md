@@ -1,10 +1,53 @@
-# Dompet Ivan v5.0 — offline Android wallet
+# Dompet Ivan v5.1 — offline Android wallet
 
 An update to Dompet Ivan 4.0. Requires Android 6.0 or newer. No account, ads, server, or internet permission; all data stays on the phone.
 
 The app's interface is in Indonesian. In this document, in-app labels are shown in **bold Indonesian** with an English translation in parentheses where helpful.
 
-Home-screen name: **Dompet Ivan** (short enough not to be cut off). Inside the app, in PDFs, and in backups: **Dompet Ivan v5.0**.
+Home-screen name: **Dompet Ivan** (short enough not to be cut off). Inside the app, in PDFs, and in backups: **Dompet Ivan v5.1**.
+
+## 5.1.0 (one book per account, a currency per account)
+
+Version 5.1.0, version code **10**. Install `Dompet_Ivan_v5.1.0.apk` over any older version with **Update** (same signing certificate, data is kept). The database is migrated automatically to **schema 7**; backups use schema 7, and older backups (schema 1–6) can still be restored.
+
+### Separate accounts and currencies
+Until 5.0.2 the whole app had a single currency, so a rupiah bank account could not live next to a yuan bank account.
+- **Each account has its own currency**, chosen when the account is created (for example **Bank Mandiri = IDR**, **Bank of China = CNY**). The opening balance is typed in that currency. An account's currency can be changed later from the account screen; existing amounts in that account are converted at a rate you confirm, and other accounts are not touched.
+- **Each account is a separate book.** Home, **Wawasan** (insights and reports), **Kontrol** (spending limits), **Rencana** (budgets, bills, goals, debts, wishlist), **Proyeksi** (forecasts and simulations), templates, PDF/CSV exports and notifications all show one account at a time, in that account's currency. Two accounts in the same currency are not mixed either.
+- **Switching accounts:** swipe the card on Home left or right, tap the dots under it, tap the account chip at the top of any tab, or pick it from **Akun & dompet**. The app remembers the last account you viewed.
+- **Total wealth** (the only combined figure): the accounts list shows an estimated total of all accounts in your **main currency**, using exchange rates you type yourself. It is information only and never feeds reports.
+- **Manual exchange rates** (`•••` → **Kurs & total kekayaan**): set "1 CNY = Rp…" yourself. The app still has **no internet permission**.
+- **Upgrading from 5.0.x:** every existing account keeps the old app currency. All existing budgets, bills, limits, goals, debts and wishlist items first belong to the main account. If you have more than one account, the app asks once, on the first launch, which account they belong to. Background checks (bill reminders, overspending alerts, the evening summary) now run for each account and name the account in the notification title.
+
+### Cross-currency transfers
+- When the two accounts of a transfer have different currencies, the form asks for the amount **sent** and the amount **received**, and an optional **fee**. The received amount is pre-filled from your rate until you type your own. The fee is recorded as an expense, **Biaya transfer** (transfer fee), in the sending account.
+- After saving, a summary shows the **effective rate** and how much you lost or gained against your own rate. You can then use the effective rate as your new rate.
+- **Riwayat kiriman** (transfer history) in **Akun & dompet** lists every cross-currency transfer with its effective rate, the difference against your current rate, and your best and worst rates.
+- Transfers now appear from the viewed account's side: **Transfer ke …** (out, −) or **Transfer dari …** (in, +, in this account's currency).
+- Forecasts for an account count its transfers as cash flow (for example a monthly remittance from the yuan account to the rupiah account). Reports, budgets and spending limits still ignore transfers.
+
+### 3D card wallet
+- Home shows **one debit-card-style 3D card per account**, stacked like a card wallet: the next accounts' cards peek out behind the current one. Swipe to switch accounts; the card flies out and the next one swings in.
+- Each card shows the account name and a currency badge (flag and code), and has its **own style**. There are two new styles, **Merah Marun** (maroon) and **Hijau Zamrud** (emerald), for **five** in total. Long-press a card to change its style.
+- The account chip in the header takes on the colour of the account's card.
+
+### Speed
+- Account balances are cached and only recalculated when data changes (`total_changes()` / `data_version`). Before, every lookup of an account name, for example once per row in a transaction list, re-added up every transaction of every account.
+- New database indexes for per-account date-range queries.
+- The forecast cache now also depends on which account is viewed.
+
+### Tests
+- `tests/V510Test.java`: 46 checks for book-scoped settings keys, currency conversion, effective rate and spread of a transfer, rate text and parsing, and transfers as an account's cash flow.
+- `tests/check_schema.py`: migrations to **schema 7** (budgets table rebuilt with the account, existing plans assigned to the main account, account currency adopted, settings moved to the main account's book), plus balances with cross-currency transfers.
+- `tests/run_ui_smoke.sh`: a new two-bank test (CNY + IDR). It covers:
+  - books are isolated (budgets, bills, limits, templates);
+  - balances with cross-currency transfers, and the total wealth figure;
+  - changing one account's currency and back;
+  - moving the old plans to another account;
+  - a backup → restore round trip;
+  - deleting an empty account;
+  - swiping the card to switch accounts;
+  - every tab and every new sheet, in every book.
 
 ## 5.0.2 (interface redesign + calculation review)
 
@@ -206,7 +249,7 @@ A **forecast confidence** card (Low/Medium/High) is always shown at the top, wit
 
 ## Backups and reports
 
-- JSON backups use **schema 6** and include transactions (with accounts), accounts, categories + icons, templates, budgets (+ rollover), bills (+ cycle), goals + deadlines (+ linked account), allocations, debts and receivables, wishlist, trash, the suggestion inbox, and settings (including currency, pay-cycle start day, safe-to-spend buffer, projection assumptions, and simulation scenarios). Device-only preferences (notification-reader apps, widget, auto-backup folder and password) are not included.
+- JSON backups use **schema 7** (5.1: account currency and card style, the account that owns each budget/bill/goal/debt/wish, and the received amount of cross-currency transfers) and include transactions (with accounts), accounts, categories + icons, templates, budgets (+ rollover), bills (+ cycle), goals + deadlines (+ linked account), allocations, debts and receivables, wishlist, trash, the suggestion inbox, and settings (including currency, pay-cycle start day, safe-to-spend buffer, projection assumptions, and simulation scenarios). Device-only preferences (notification-reader apps, widget, auto-backup folder and password) are not included.
 - Backups with schema 1–5 (Dompet 1.x–4.0) can still be restored, including password-protected automatic backups. Restoring **replaces** all data on the phone.
 - PDF, CSV, and JSON files always contain the real amounts, even when privacy mode is on.
 
@@ -215,7 +258,7 @@ A **forecast confidence** card (Low/Medium/High) is always shown at the top, wit
 Verified:
 
 - The 5.0 APK was compiled, dexed, aligned, and signed (v1/v2/v3 schemes). Its SHA-256 certificate `4d:b3:85:79…7f:6d:8e` is **the same** as releases 3.5 and 4.0, so it installs as an update.
-- `python3 tests/check_schema.py`: migrations from v1, v2, v2.5, and 3.x (schema 4) to **schema 6** (data, balances, categories, main account, goals, and templates stay intact; existing bills stay monthly), a fresh install, transfer balances, **every SQL query in the source code** against schema 6, and checks that **reset and currency conversion cover every table and amount column** and that every table is included in backups.
+- `python3 tests/check_schema.py`: migrations from v1, v2, v2.5, and 3.x (schema 4) to **schema 7** (data, balances, categories, main account and its currency, goals, and templates stay intact; existing bills stay monthly; existing plans belong to the main account), adopting a 5.0 database, a fresh install, balances with same- and cross-currency transfers, **every SQL query in the source code** against schema 7, and checks that **reset and currency conversion cover every table and amount column** and that every table is included in backups.
 - `bash tests/run_logic_tests.sh`: all earlier suites still pass (980+ logic, 12,000+ forecast & simulation, 150,000+ 4.0 checks), **plus 129,000+ new 5.0 checks** (`tests/V5Test.java`): the pay cycle for every start day 1–28 over three years, cycle-aware end-of-month forecast, safe-to-spend (bills, income timing, buffer, goals, monthly limit, and 2,000 randomized runs proving the balance never drops below the buffer), the personal pace curve, notification parsing (real-world style texts, ignored OTP/promo/failed messages, amount formats, 3,000 random texts), CSV import (BCA, Mandiri/BRI, e-wallet, Dompet's own export, date formats, 1,000 random files), backup encryption (wrong password rejected, Base64 matches the JDK), personal inflation, subscription detection, and weekly/monthly reports. The 4.0 checks are (`tests/V4Test.java`): formatting/parsing/calculator for 18 currencies (including cents, decimal comma, and symbols with a space), round-trip rate conversion, extreme values, scaled thresholds, privacy masking, conversion of simulation scenarios, bill cycles (weekly through yearly, 31 Jan → 30 Apr → 31 Jul, 29 Feb), monthly burden, scheduling and monthly forecasts with yearly/weekly/quarterly bills, and 300 randomized tests.
 
 **Not** yet verified:
@@ -270,6 +313,6 @@ python3 tests/check_schema.py
 bash tests/run_logic_tests.sh
 ```
 
-The output is `Dompet_Ivan_v5.0.2.apk`. With the official Android SDK, set `ANDROID_JAR=/path/sdk/platforms/android-35/android.jar` (the code stays compatible with API 23). For the next update, increase `versionCode` in `AndroidManifest.xml`, `build.sh`, and `MainActivity.VERSION_CODE`.
+The output is `Dompet_Ivan_v5.1.0.apk`. With the official Android SDK, set `ANDROID_JAR=/path/sdk/platforms/android-35/android.jar` (the code stays compatible with API 23). For the next update, increase `versionCode` in `AndroidManifest.xml`, `build.sh`, and `MainActivity.VERSION_CODE`.
 
 Coding rules: **don't use lambdas or method references**, because `dx` doesn't desugar them. Don't call APIs above level 23 directly; use `Build.VERSION.SDK_INT` checks and reflection.

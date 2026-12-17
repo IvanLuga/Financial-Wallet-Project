@@ -71,17 +71,54 @@ final class Home {
     heroView.setAlpha(1f - 0.6f * f);
   }
 
+  /** Gaya kartu akun: pilihan pengguna, atau bergiliran per akun agar setiap akun langsung berbeda. */
+  int styleOf(Account x) {
+    if (x == null) return 0;
+    if (x.card >= 0) return x.card % Ui.BankCard.STYLES;
+    if (x.id == 1) return Math.max(0, Math.min(Ui.BankCard.STYLES - 1, a.prefs.getInt("card_style", 0)));
+    return (int) ((x.id - 1) % Ui.BankCard.STYLES);
+  }
+
+  /** Arah masuk kartu setelah digeser ke akun lain (1 = dari kanan, -1 = dari kiri, 0 = tanpa geser). */
+  private int enterDir;
+
   /**
-   * Kartu saldo 3D bergaya kartu debit (5.0.2): geser jari untuk memiringkan, ketuk untuk membalik ke rincian
-   * siklus, tahan untuk ganti gaya kartu. Koin berputar = pintasan ke akun.
+   * Dompet kartu 3D (5.1): satu kartu bergaya kartu debit per akun, ditumpuk. Geser kartu ke kiri/kanan untuk pindah
+   * akun (seluruh aplikasi ikut pindah buku), geser sedikit untuk memiringkan, ketuk untuk membalik ke rincian
+   * siklus, tahan untuk ganti gaya kartu akun ini. Koin berputar = pintasan ke daftar akun.
    */
   private void hero(LinearLayout body, final long total, final long reserved, final long inc, final long exp) {
-    int style = Math.max(0, Math.min(Ui.BankCard.STYLES - 1, a.prefs.getInt("card_style", 0)));
-    final Ui.BankCard hero = ui.new BankCard(style, 20);
+    final ArrayList<Account> books = db.accounts(false);
+    final Account acc = db.bookAccount();
+    int at = 0;
+    for (int i = 0; i < books.size(); i++) if (books.get(i).id == Db.book) at = i;
+    final int index = at;
+    final Fmt.Currency cur = Fmt.cur;
+
+    // Tumpukan: kartu akun berikutnya mengintip di belakang, seperti dompet kartu.
+    FrameLayout deck = new FrameLayout(a);
+    deck.setClipChildren(false);
+    deck.setClipToPadding(false);
+    int behind = Math.min(2, books.size() - 1);
+    ui.pad(deck, 0, behind * 9, 0, 0);
+    LinearLayout.LayoutParams dp = Ui.lp(Ui.MATCH, Ui.WRAP);
+    dp.leftMargin = ui.dp(2); dp.rightMargin = ui.dp(2);
+    body.addView(deck, dp);
+    for (int k = behind; k >= 1; k--) {
+      Account next = books.get((index + k) % books.size());
+      Ui.BankCard ghost = ui.new BankCard(styleOf(next), 20);
+      ghost.setElevation(ui.dp(14 - 4 * k));
+      ghost.setScaleX(1f - 0.06f * k);
+      ghost.setScaleY(1f - 0.06f * k);
+      ghost.setPivotY(0);
+      ghost.setTranslationY(-ui.dp(9) * k);
+      ghost.setAlpha(1f - 0.22f * k);
+      ghost.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      deck.addView(ghost, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
+    }
+    final Ui.BankCard hero = ui.new BankCard(styleOf(acc), 20);
     hero.setElevation(ui.dp(14));
-    LinearLayout.LayoutParams hp = Ui.lp(Ui.MATCH, Ui.WRAP);
-    hp.leftMargin = ui.dp(2); hp.rightMargin = ui.dp(2);
-    body.addView(hero, hp);
+    deck.addView(hero, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
     heroView = hero;
     heroBack = false;
     final int soft = 0xD9FFFFFF;
@@ -95,6 +132,7 @@ final class Home {
 
     // --- Sisi depan
     LinearLayout top = ui.row();
+    top.setGravity(Gravity.CENTER_VERTICAL);
     front.addView(top);
     android.text.SpannableStringBuilder brand = new android.text.SpannableStringBuilder("dompet");
     int st = brand.length();
@@ -105,20 +143,25 @@ final class Home {
     brandView.setText(brand);
     brandView.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.ITALIC));
     top.addView(brandView, Ui.weight(1));
-    TextView kind = ui.caps("Debit · Pribadi", soft);
-    kind.setTextSize(9.5f);
+    TextView kind = ui.label(cur.flag + " " + cur.code, 11.5f, Color.WHITE);
+    kind.setLetterSpacing(0.08f);
+    kind.setBackground(ui.stroke(0x26FFFFFF, 0x59FFFFFF, 50));
+    ui.pad(kind, 9, 3, 9, 3);
     top.addView(kind);
     ui.gap(front, 12);
     front.addView(ui.new Chip(), Ui.lp(ui.dp(90), ui.dp(32)));
     ui.gap(front, 10);
-    front.addView(ui.caps("Total saldo", hero.accent()));
+    TextView accName = ui.caps((acc == null ? "Saldo" : (acc.icon.isEmpty() ? "" : acc.icon + " ") + acc.name), hero.accent());
+    accName.setSingleLine(true);
+    accName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    front.addView(accName);
     final TextView amount = ui.title(a.money(total), 27);
     amount.setTextColor(Color.WHITE);
     amount.setSingleLine(true);
     amount.setShadowLayer(ui.dp(3), 0, ui.dp(1), 0x66000000);
     front.addView(amount);
     if (!a.hide) ui.countUp(amount, total, a.moneyF);
-    TextView avail = ui.text("Tersedia setelah target: " + a.money(total - reserved), 11.5f, soft);
+    TextView avail = ui.text(reserved > 0 ? "Tersedia setelah target: " + a.money(total - reserved) : "Saldo akun · " + cur.name, 11.5f, soft);
     avail.setSingleLine(true);
     front.addView(avail);
     front.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 1f));
@@ -136,7 +179,7 @@ final class Home {
     TextView flow = ui.text("↑ " + compact(inc) + "   ↓ " + compact(exp) + "   · " + Fmt.monthShort(a.period), 11.5f, soft);
     flow.setSingleLine(true);
     holder.addView(flow);
-    final Ui.Coin coin = ui.new Coin(Fmt.cur.symbol);
+    final Ui.Coin coin = ui.new Coin(cur.symbol.trim());
     coin.setContentDescription("Kelola akun & dompet");
     bottom.addView(coin, Ui.lp(ui.dp(46), ui.dp(46)));
     ui.click(coin, new Runnable() { public void run() { coin.spin(2, 900); a.forms.accounts(); } });
@@ -156,9 +199,31 @@ final class Home {
     TextView sparkNote = ui.text("Saldo 30 hari terakhir", 10.5f, soft);
     back.addView(sparkNote);
 
-    TextView hint = ui.text("Ketuk: balik kartu  ·  geser: miringkan  ·  tahan: ganti gaya", 11, ui.faint);
+    // Titik akun (ketuk untuk pindah) + petunjuk gerakan.
+    if (books.size() > 1) {
+      LinearLayout dots = ui.row();
+      dots.setGravity(Gravity.CENTER);
+      ui.pad(dots, 0, 12, 0, 0);
+      for (int i = 0; i < books.size(); i++) {
+        final Account x = books.get(i);
+        final int dir = i > index ? 1 : -1;
+        View dot = new View(a);
+        boolean on = i == index;
+        dot.setBackground(ui.round(on ? Ui.cardColors(styleOf(x))[0] : Ui.alpha(ui.muted, 0.35f), 8));
+        dot.setContentDescription("Akun " + x.name);
+        LinearLayout.LayoutParams p = Ui.lp(ui.dp(on ? 22 : 8), ui.dp(8));
+        p.leftMargin = p.rightMargin = ui.dp(3);
+        FrameLayout hit = new FrameLayout(a);
+        ui.pad(hit, 2, 8, 2, 8);
+        hit.addView(dot, new FrameLayout.LayoutParams(p.width, p.height));
+        if (!on) ui.click(hit, new Runnable() { public void run() { swipeTo(hero, x.id, dir); } });
+        dots.addView(hit);
+      }
+      body.addView(dots, Ui.lp(Ui.MATCH, Ui.WRAP));
+    }
+    TextView hint = ui.text(books.size() > 1 ? "Geser kartu: ganti akun  ·  ketuk: balik  ·  tahan: ganti gaya" : "Ketuk: balik kartu  ·  geser: miringkan  ·  tahan: ganti gaya", 11, ui.faint);
     hint.setGravity(Gravity.CENTER);
-    ui.pad(hint, 0, 8, 0, 0);
+    ui.pad(hint, 0, books.size() > 1 ? 0 : 8, 0, 0);
     LinearLayout.LayoutParams hip = Ui.lp(Ui.MATCH, Ui.WRAP);
     hip.bottomMargin = ui.dp(12);
     body.addView(hint, hip);
@@ -189,65 +254,104 @@ final class Home {
     final Runnable pickStyle = new Runnable() { public void run() { cardStyle(); } };
     hero.setClickable(true);
     hero.setLongClickable(true);
-    hero.setContentDescription("Kartu saldo. Total " + a.money(total) + ". Ketuk untuk melihat rincian, tahan untuk ganti gaya kartu.");
+    hero.setContentDescription("Kartu " + (acc == null ? "saldo" : acc.name) + ". Saldo " + a.money(total) + ". Ketuk untuk rincian, tahan untuk ganti gaya kartu"
+      + (books.size() > 1 ? ", geser ke samping untuk ganti akun." : "."));
     hero.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { flip.run(); } });
     hero.setOnLongClickListener(new View.OnLongClickListener() { public boolean onLongClick(View v) { pickStyle.run(); return true; } });
     final float slop = android.view.ViewConfiguration.get(a).getScaledTouchSlop();
     final long longMs = android.view.ViewConfiguration.getLongPressTimeout();
     hero.setOnTouchListener(new View.OnTouchListener() {
       float dx, dy;
-      boolean moved, longFired;
+      boolean moved, longFired, sideways;
       final Runnable longPress = new Runnable() {
         public void run() { longFired = true; hero.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); pickStyle.run(); }
       };
       public boolean onTouch(View v, android.view.MotionEvent e) {
         switch (e.getActionMasked()) {
           case android.view.MotionEvent.ACTION_DOWN:
-            dx = e.getX(); dy = e.getY(); moved = false; longFired = false;
+            dx = e.getX(); dy = e.getY(); moved = false; longFired = false; sideways = false;
             v.postDelayed(longPress, longMs);
             return true;
-          case android.view.MotionEvent.ACTION_MOVE:
-            if (!moved && (Math.abs(e.getX() - dx) > slop || Math.abs(e.getY() - dy) > slop)) { moved = true; v.removeCallbacks(longPress); }
+          case android.view.MotionEvent.ACTION_MOVE: {
+            float mx = e.getX() - dx, my = e.getY() - dy;
+            if (!moved && (Math.abs(mx) > slop || Math.abs(my) > slop)) {
+              moved = true;
+              v.removeCallbacks(longPress);
+              sideways = books.size() > 1 && Math.abs(mx) > Math.abs(my);
+              if (sideways) v.getParent().requestDisallowInterceptTouchEvent(true);
+            }
             if (moved && ui.animate) {
               float fx = Math.max(-1, Math.min(1, e.getX() / Math.max(1, v.getWidth()) * 2 - 1)), fy = Math.max(-1, Math.min(1, e.getY() / Math.max(1, v.getHeight()) * 2 - 1));
               v.setRotationY(fx * 11f);
               v.setRotationX(-fy * 9f);
+              if (sideways) v.setTranslationX(mx * 0.55f);
               hero.tilt(fx, fy);
             }
             return true;
-          case android.view.MotionEvent.ACTION_UP:
+          }
+          case android.view.MotionEvent.ACTION_UP: {
             v.removeCallbacks(longPress);
             if (!moved && !longFired) { v.performClick(); return true; }
+            float mx = e.getX() - dx;
+            if (sideways && Math.abs(mx) > v.getWidth() * 0.22f) {
+              int dir = mx < 0 ? 1 : -1; // geser ke kiri = akun berikutnya
+              Account next = books.get(((index + dir) % books.size() + books.size()) % books.size());
+              hero.tilt(0, 0);
+              swipeTo(hero, next.id, dir);
+              return true;
+            }
+          }
             // lanjut: kembali tegak
           case android.view.MotionEvent.ACTION_CANCEL:
             v.removeCallbacks(longPress);
             hero.tilt(0, 0);
-            if (ui.animate) v.animate().rotationX(0).rotationY(0).setDuration(420).setInterpolator(new android.view.animation.OvershootInterpolator(2.5f)).start();
+            if (ui.animate) v.animate().rotationX(0).rotationY(0).translationX(0).setDuration(420).setInterpolator(new android.view.animation.OvershootInterpolator(2.5f)).start();
+            else v.setTranslationX(0);
             return true;
           default: return false;
         }
       }
     });
     if (ui.animate) {
-      hero.setAlpha(0f);
-      hero.setRotationX(-28f);
-      hero.setScaleX(0.9f); hero.setScaleY(0.9f);
-      hero.animate().alpha(1f).rotationX(0).scaleX(1f).scaleY(1f).setDuration(560).setInterpolator(new android.view.animation.OvershootInterpolator(1.3f)).start();
+      if (enterDir != 0) {
+        // Masuk dari samping sambil berputar, seperti kartu yang ditarik dari dompet.
+        hero.setAlpha(0f);
+        hero.setTranslationX(enterDir * ui.dp(160));
+        hero.setRotationY(-enterDir * 38f);
+        hero.animate().alpha(1f).translationX(0).rotationY(0).setDuration(420).setInterpolator(new android.view.animation.OvershootInterpolator(1.1f)).start();
+      } else {
+        hero.setAlpha(0f);
+        hero.setRotationX(-28f);
+        hero.setScaleX(0.9f); hero.setScaleY(0.9f);
+        hero.animate().alpha(1f).rotationX(0).scaleX(1f).scaleY(1f).setDuration(560).setInterpolator(new android.view.animation.OvershootInterpolator(1.3f)).start();
+      }
       hero.sweep();
     }
+    enterDir = 0;
+  }
+
+  /** Kartu terbang ke samping lalu buku berganti; kartu akun berikutnya masuk dari sisi seberang. */
+  private void swipeTo(View card, final long id, final int dir) {
+    card.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+    enterDir = dir;
+    if (!ui.animate) { a.switchBook(id, dir); return; }
+    card.animate().translationX(-dir * card.getWidth() * 0.9f).rotationY(dir * 42f).alpha(0f).setDuration(210)
+      .setInterpolator(new android.view.animation.AccelerateInterpolator()).withEndAction(new Runnable() {
+        public void run() { a.switchBook(id, dir); }
+      }).start();
   }
 
   private String compact(long v) { return a.hide ? Fmt.masked() : Fmt.compact(v); }
 
-  /** Pilihan gaya kartu saldo (tersimpan di preferensi tampilan). */
+  /** Pilihan gaya kartu untuk akun aktif (tersimpan per akun). */
   void cardStyle() {
-    final Ui.Sheet s = ui.sheet("Gaya kartu saldo", "Terinspirasi kartu debit bank, dengan warna dan motif sendiri");
-    int cur = a.prefs.getInt("card_style", 0);
-    String[] icons = {"🔷", "🔶", "⬛"};
+    final Account acc = db.bookAccount();
+    final Ui.Sheet s = ui.sheet("Gaya kartu " + (acc == null ? "saldo" : acc.name), "Terinspirasi kartu debit bank, dengan warna dan motif sendiri");
+    int cur = styleOf(acc);
     for (int i = 0; i < Ui.BankCard.STYLES; i++) {
       final int v = i;
-      s.item(icons[i], Ui.CARD_NAMES[i] + (cur == i ? "  ✓" : ""), Ui.CARD_NOTES[i], ui.primary, new Runnable() {
-        public void run() { a.prefs.edit().putInt("card_style", v).apply(); a.render(false); }
+      s.item(Ui.CARD_ICONS[i], Ui.CARD_NAMES[i] + (cur == i ? "  ✓" : ""), Ui.CARD_NOTES[i], Ui.cardColors(i)[0], new Runnable() {
+        public void run() { s.dismiss(); if (acc != null) db.setCard(acc.id, v); a.render(false); }
       });
     }
     s.show();
@@ -302,7 +406,10 @@ final class Home {
     long[] net = new long[n];
     for (Tx t : db.range(from, today)) {
       int i = Fmt.daysBetween(from, t.date);
-      if (i >= 0 && i < n && t.type != Model.TRANSFER) net[i] += t.type == Model.INCOME ? t.amount : -t.amount;
+      if (i < 0 || i >= n) continue;
+      // Transfer ikut mengubah saldo akun ini: keluar mengurangi, masuk menambah nominal yang diterima.
+      if (t.type == Model.TRANSFER) net[i] += t.toAccount == Db.book && t.account != Db.book ? Model.received(t) : -t.amount;
+      else net[i] += t.type == Model.INCOME ? t.amount : -t.amount;
     }
     long[] out = new long[n];
     long bal = total;
@@ -350,9 +457,14 @@ final class Home {
     ArrayList<Account> list = db.accounts(false);
     LinearLayout strip = ui.row();
     ui.pad(strip, 2, 2, 0, 6);
+    if (list.size() < 2) list.clear(); // satu akun: sudah tampil di kartu
     for (final Account x : list) {
+      final boolean on = x.id == Db.book;
+      int tint = Ui.cardColors(styleOf(x))[0];
+      Fmt.Currency xc = Db.currencyOf(x);
       LinearLayout c = ui.col();
-      c.setBackground(ui.ripple(ui.dark ? ui.stroke(Ui.alpha(ui.surface, 0.88f), Ui.alpha(0xFFFFFFFF, 0.09f), 20) : ui.round(ui.surface, 20), Ui.alpha(ui.primary, 0.15f)));
+      c.setBackground(ui.ripple(on ? ui.stroke(Ui.alpha(tint, ui.dark ? 0.30f : 0.10f), Ui.alpha(tint, 0.7f), 20)
+        : ui.dark ? ui.stroke(Ui.alpha(ui.surface, 0.88f), Ui.alpha(0xFFFFFFFF, 0.09f), 20) : ui.round(ui.surface, 20), Ui.alpha(tint, 0.2f)));
       if (!ui.dark) c.setElevation(ui.dp(1.5f));
       c.setMinimumWidth(ui.dp(128));
       ui.pad(c, 14, 12, 18, 12);
@@ -360,16 +472,17 @@ final class Home {
       TextView ic = ui.text(x.icon.isEmpty() ? "💳" : x.icon, 16, ui.text);
       r.addView(ic);
       ui.hgap(r, 6);
-      r.addView(ui.label(x.name, 12.5f, ui.muted));
+      r.addView(ui.label(x.name, 12.5f, on ? ui.text : ui.muted));
       c.addView(r);
-      c.addView(ui.label(a.money(x.balance), 15.5f, x.balance < 0 ? ui.red : ui.text));
-      ui.click(c, new Runnable() { public void run() { a.home.showAccount(x); } });
+      c.addView(ui.label(a.hide ? Fmt.masked() : Fmt.rp(x.balance, xc), 15.5f, x.balance < 0 ? ui.red : ui.text));
+      c.addView(ui.text(xc.flag + " " + xc.code + (on ? " · dilihat" : ""), 11, on ? tint : ui.faint));
+      ui.click(c, new Runnable() { public void run() { if (!on) a.switchBook(x.id, x.id > Db.book ? 1 : -1); } });
       LinearLayout.LayoutParams p = Ui.lp(Ui.WRAP, Ui.WRAP);
       p.rightMargin = ui.dp(10);
       strip.addView(c, p);
       ui.enter(c, strip.getChildCount());
     }
-    TextView add = ui.label(list.size() > 1 ? "＋" : "＋ Akun", 15, ui.primary);
+    TextView add = ui.label(list.size() > 1 ? "＋" : "＋ Akun / bank lain", 15, ui.primary);
     add.setGravity(Gravity.CENTER);
     add.setBackground(ui.ripple(ui.stroke(ui.bg, Ui.alpha(ui.primary, 0.5f), 18), Ui.alpha(ui.primary, 0.2f)));
     ui.pad(add, 18, 0, 18, 0);
@@ -381,10 +494,7 @@ final class Home {
     body.addView(h, p);
   }
 
-  void showAccount(Account x) {
-    ArrayList<Tx> list = db.query("account=? OR to_account=?", new String[]{Long.toString(x.id), Long.toString(x.id)}, "500");
-    showResults(list, x.icon + " " + x.name + " · saldo " + a.money(x.balance) + (list.size() >= 500 ? " · 500 terbaru" : ""));
-  }
+
 
   private void controlStatus(LinearLayout body, String period, String today) {
     Control.Settings s = Control.load(db);

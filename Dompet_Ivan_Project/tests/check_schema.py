@@ -1,4 +1,4 @@
-"""Uji migrasi database & validitas SQL Dompet Ivan 5.0 (skema 6) dengan SQLite (bukan uji UI Android).
+"""Uji migrasi database & validitas SQL Dompet Ivan 5.1 (skema 7) dengan SQLite (bukan uji UI Android).
 
 Membaca SQL langsung dari Schema.java / Db.java / Backup.java / Control.java lalu:
   1. membuat database versi lama (v1, v2, v2.5) berisi data contoh,
@@ -27,7 +27,7 @@ def array(name):
     return [java_str(x) for x in re.findall(r'"((?:\\.|[^"\\])*)"', block)]
 
 
-V1, V2, V3, V4, V5, V6 = array("V1"), array("V2"), array("V3"), array("V4"), array("V5"), array("V6")
+V1, V2, V3, V4, V5, V6, V7 = array("V1"), array("V2"), array("V3"), array("V4"), array("V5"), array("V6"), array("V7")
 EXP, INC = array("EXP"), array("INC")
 ICONS = [tuple(java_str(y) for y in re.findall(r'"((?:\\.|[^"\\])*)"', p))
          for p in re.findall(r"\{(\"[^{}]*?\", \"[^{}]*?\")\}", re.search(r"DEFAULT_ICONS = \{(.*?)\};", schema, re.S).group(1))]
@@ -36,6 +36,14 @@ assert len(ICONS) >= 10, ICONS
 seed_sql = re.findall(r'rawQuery\("((?:\\.|[^"\\])*)"', db_src[db_src.index("static void seedCategories"):db_src.index("static void seedIcons")])
 seed_sql = [java_str(s) for s in seed_sql]
 icon_sql = [java_str(s) for s in re.findall(r'execSQL\("((?:\\.|[^"\\])*)"', db_src[db_src.index("static void seedIcons"):db_src.index("static void insertCategory")])]
+
+
+adopt_src = db_src[db_src.index("static void adoptLegacy"):db_src.index("private void upgradeTo3")]
+adopt_sql = [java_str(s) for s in re.findall(r'execSQL\("((?:\\.|[^"\\])*)"', adopt_src)]
+books_src = (SRC / "Books.java").read_text(encoding="utf-8")
+BOOK_KEYS = re.findall(r'"(\w+)"', re.search(r"KEYS = \{([^}]*)\}", books_src).group(1))
+BOOK_PREFIXES = re.findall(r'"(\w+)"', re.search(r"PREFIXES = \{([^}]*)\}", books_src).group(1))
+assert "limit_month" in BOOK_KEYS and "sim_" in BOOK_PREFIXES, (BOOK_KEYS, BOOK_PREFIXES)
 
 
 def insert_category(con, typ, name, icon=""):
@@ -79,6 +87,19 @@ def upgrade(con, old):
         for s in V5: con.execute(s)
     if old < 6:
         for s in V6: con.execute(s)
+    if old < 7:
+        for s in V7: con.execute(s)
+        adopt_legacy(con)
+
+
+def adopt_legacy(con):
+    """Cerminan Db.adoptLegacy (5.1): akun tanpa mata uang memakai mata uang lama, pengaturan nominal ke buku 1."""
+    base = (con.execute("SELECT value FROM settings WHERE key='currency'").fetchone() or ("IDR",))[0]
+    con.execute(adopt_sql[0], (base,))
+    for (k,) in con.execute("SELECT key FROM settings").fetchall():
+        if k in BOOK_KEYS or any(k.startswith(p) for p in BOOK_PREFIXES):
+            con.execute(adopt_sql[1], ("b1_" + k, k))
+            con.execute("DELETE FROM settings WHERE key=?", (k,))
 
 
 def legacy(version):
@@ -156,8 +177,15 @@ for version in (1, 2, 3, 4):
         assert con.execute("SELECT SUM(amount) FROM contributions").fetchone()[0] == 500000
     if version >= 3:
         assert con.execute("SELECT account FROM templates").fetchone()[0] == 1
+    # 5.1: semua akun bermata uang (lama), rencana lama milik akun utama, transfer tanpa to_amount.
+    assert con.execute("SELECT DISTINCT currency FROM accounts").fetchall() == [("IDR",)]
+    assert con.execute("SELECT COUNT(*) FROM tx WHERE to_amount<>0").fetchone()[0] == 0
+    for t in ("bills", "goals", "debts", "wishes", "budgets"):
+        assert con.execute(f"SELECT COUNT(*) FROM {t} WHERE book<>1").fetchone()[0] == 0, t
+    if version in (2, 3):
+        assert con.execute("SELECT book,period,category,lim FROM budgets").fetchall() == [(1, "2026-09", "Makan & minum", 1500000)], "amplop lama hilang saat tabel dibangun ulang"
     results.append(con)
-    print(f"PASS migrasi v{version} -> skema 6: transaksi, saldo, kategori, akun utama, target, template, tagihan bulanan")
+    print(f"PASS migrasi v{version} -> skema 7: transaksi, saldo, kategori, akun utama + mata uang, target, template, tagihan, amplop per buku")
 
 fresh = sqlite3.connect(":memory:")
 with fresh:
@@ -165,18 +193,43 @@ with fresh:
     upgrade(fresh, 1)
 assert fresh.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == len(EXP) + len(INC)
 assert fresh.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 1
-print("PASS instalasi baru: kategori bawaan + akun utama")
+assert fresh.execute("SELECT currency FROM accounts").fetchone()[0] == "IDR"
+print("PASS instalasi baru: kategori bawaan + akun utama (IDR)")
 
-# Transfer tidak mengubah saldo total; saldo per akun benar.
+# Database 5.0 (skema 6) dengan mata uang CNY, dua akun, batas kontrol & simulasi -> skema 7.
+old6 = legacy4()
+with old6:
+    upgrade(old6, 4)  # sampai skema 7 lalu kembalikan settings ke bentuk lama untuk menguji adopsi
+    old6.execute("INSERT INTO settings(key,value) VALUES('currency','CNY')")
+    old6.execute("INSERT INTO settings(key,value) VALUES('limit_month','300000')")
+    old6.execute("INSERT INTO settings(key,value) VALUES('sim_cur','x')")
+    old6.execute("INSERT INTO settings(key,value) VALUES('name','Ivan')")
+    old6.execute("UPDATE accounts SET currency=''")
+    old6.execute("INSERT INTO accounts(name,icon,currency) VALUES('Mandiri','🏦','')")
+    adopt_legacy(old6)
+assert old6.execute("SELECT DISTINCT currency FROM accounts").fetchall() == [("CNY",)], "akun lama harus ikut mata uang lama"
+kv = dict(old6.execute("SELECT key,value FROM settings").fetchall())
+assert kv.get("b1_limit_month") == "300000" and kv.get("b1_sim_cur") == "x" and "limit_month" not in kv, kv
+assert kv.get("name") == "Ivan" and kv.get("currency") == "CNY", "pengaturan global tidak boleh dipindah"
+print("PASS adopsi data 5.0: mata uang akun, pengaturan nominal ke buku akun utama, pengaturan global tetap")
+
+# Saldo per akun (query Db.loadAccounts) dengan transfer sama mata uang & antar mata uang (to_amount).
 con = results[-1]
+bal_sql = [java_str(s) for s in re.findall(r'rawQuery\("((?:\\.|[^"\\])*)"', db_src[db_src.index("private ArrayList<Account> loadAccounts"):db_src.index("static Fmt.Currency currencyOf")])]
+def per_account(con):
+    out = {}
+    for acc, v in con.execute(bal_sql[0]).fetchall() + con.execute(bal_sql[1]).fetchall():
+        out[acc] = out.get(acc, 0) + v
+    return out
 with con:
-    con.execute("INSERT INTO accounts(name,icon) VALUES('BCA','🏦')")
+    con.execute("INSERT INTO accounts(name,icon,currency) VALUES('BCA','🏦','IDR')")
+    con.execute("INSERT INTO accounts(name,icon,currency) VALUES('Bank of China','🏦','CNY')")
     con.execute("INSERT INTO tx(date,type,amount,category,note,account,to_account) VALUES('2026-09-10',2,1000000,'Transfer','',1,2)")
-assert balance(con) == 4775000
-per = dict(con.execute("SELECT account, SUM(CASE WHEN type=1 THEN amount ELSE -amount END) FROM tx GROUP BY account").fetchall())
-inc = dict(con.execute("SELECT to_account, SUM(amount) FROM tx WHERE type=2 GROUP BY to_account").fetchall())
-assert per[1] == 3775000 and inc[2] == 1000000
-print("PASS transfer antar-akun: total tetap, saldo per akun benar")
+    # 1.000.000 IDR dikirim ke akun CNY, diterima CN¥440,00 (44000 sen)
+    con.execute("INSERT INTO tx(date,type,amount,category,note,account,to_account,to_amount) VALUES('2026-09-11',2,1000000,'Transfer','',1,3,44000)")
+per = per_account(con)
+assert per[1] == 2775000 and per[2] == 1000000 and per[3] == 44000, per
+print("PASS saldo per akun: transfer sama mata uang & antar mata uang (nominal diterima) benar")
 
 # Semua SQL di kode sumber harus valid terhadap skema hasil migrasi.
 all_src = db_src + others
@@ -208,11 +261,14 @@ assert set(re.findall(r'"(\w+)"', tx_cols)) <= {r[1] for r in con.execute("PRAGM
 for table in ("tx", "accounts", "debts", "wishes", "goals", "templates", "bills", "budgets", "settings", "categories", "contributions"):
     existing = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
     assert existing, table
-print(f"PASS {checked} pernyataan SQL/kolom di kode sumber valid terhadap skema 6")
+print(f"PASS {checked} pernyataan SQL/kolom di kode sumber valid terhadap skema 7")
 
 # Kolom nominal (konversi mata uang) & tabel reset harus ada.
-for table, col in re.findall(r'\{"(\w+)", "(\w+)"\}', re.search(r"MONEY_COLUMNS = \{(.*?)\};", db_src, re.S).group(1)):
+money = re.findall(r'\{"(\w+)", "(\w+)", "([^"]*)"\}', re.search(r"MONEY_COLUMNS = \{(.*?)\};", db_src, re.S).group(1))
+assert len(money) >= 10, money
+for table, col, where in money:
     assert col in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}, (table, col)
+    con.execute(f"SELECT rowid,{col} FROM {table} WHERE {where}", (1,)).fetchall()  # syarat per buku valid
 for group in ("DATA_TABLES", "STRUCTURE_TABLES"):
     for t in re.findall(r'"(\w+)"', re.search(group + r" = \{([^}]*)\}", db_src).group(1)):
         assert con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone(), t

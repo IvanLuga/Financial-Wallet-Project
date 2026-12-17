@@ -162,7 +162,7 @@ final class PdfReport {
     c.drawText(r.label, L, 82, p);
     font(10, false, 0xFFD5EFEA);
     c.drawText(Fmt.dayLabel(r.from) + " – " + Fmt.dayLabel(r.to) + " · " + r.days + " hari", L, 102, p);
-    c.drawText("Saldo seluruh akun saat ekspor: " + Fmt.rp(db.total()), L, 120, p);
+    c.drawText("Akun " + db.accountName(Db.book) + " (" + Fmt.cur.code + ") · saldo saat ekspor: " + Fmt.rp(db.total()), L, 120, p);
     p.setTextAlign(Paint.Align.RIGHT);
     if (r.health != null) {
       font(30, true, Color.WHITE); p.setTextAlign(Paint.Align.RIGHT);
@@ -312,7 +312,8 @@ final class PdfReport {
       String acc = accounts.containsKey(t.account) ? accounts.get(t.account) : "Akun #" + t.account;
       if (t.type == Model.TRANSFER) acc += " → " + (accounts.containsKey(t.toAccount) ? accounts.get(t.toAccount) : "#" + t.toAccount);
       rows.add(new String[]{Fmt.dayLabel(t.date), t.type == 1 ? "Masuk" : t.type == 0 ? "Keluar" : "Transfer", t.cat, acc, t.note,
-        (t.type == 1 ? "+" : t.type == 0 ? "-" : "") + Fmt.rp(t.amount)});
+        // Transfer masuk ditulis dalam mata uang akun ini (nominal yang diterima).
+        t.type == Model.TRANSFER && t.toAccount == Db.book ? "+" + Fmt.rp(Model.received(t)) : (t.type == 1 ? "+" : "-") + Fmt.rp(t.amount)});
     }
     if (rows.isEmpty()) rows.add(new String[]{"–", "", "Belum ada transaksi", "", "", ""});
     table(new String[]{"Tanggal", "Jenis", "Kategori", "Akun", "Catatan", "Jumlah"}, new float[]{0.15f, 0.1f, 0.18f, 0.17f, 0.23f, 0.17f}, new boolean[]{false, false, false, false, false, true}, rows);

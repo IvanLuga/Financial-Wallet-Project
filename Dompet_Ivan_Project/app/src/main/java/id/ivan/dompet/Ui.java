@@ -642,16 +642,23 @@ final class Ui {
    * lingkaran halus di kanan atas, lapisan kilap, tepi berkilau, dan kilau yang menyapu. Sisi belakang punya pita
    * magnetik. Kemiringan diatur lewat tilt(); rotasi view-nya diurus pemanggil. Rasio = kartu ATM (85,6 × 54 mm).
    */
-  static final String[] CARD_NAMES = {"Biru Samudra", "Toska Senja", "Obsidian"};
-  static final String[] CARD_NOTES = {"Biru tua pekat + gelombang emas", "Toska + gelombang jingga", "Hitam doff + aksen perak"};
+  static final String[] CARD_NAMES = {"Biru Samudra", "Toska Senja", "Obsidian", "Merah Marun", "Hijau Zamrud"};
+  static final String[] CARD_NOTES = {"Biru tua pekat + gelombang emas", "Toska + gelombang jingga", "Hitam doff + aksen perak", "Marun pekat + aksen emas pucat", "Zamrud tua + aksen hijau limau"};
+  static final String[] CARD_ICONS = {"🔷", "🔶", "⬛", "🟥", "🟩"};
+
+  /** Warna kartu per gaya: {dasar terang, dasar gelap, aksen, aksen terang}. */
+  static final int[][] CARD_COLORS = {
+    {0xFF1149B0, 0xFF061A4A, 0xFFF5B71E, 0xFFFFDC7C},
+    {0xFF008A93, 0xFF004650, 0xFFF26A1B, 0xFFFFA65E},
+    {0xFF2E323D, 0xFF08090C, 0xFFAEB5C2, 0xFFEEF1F6},
+    {0xFFA3142F, 0xFF3D0510, 0xFFE2B85C, 0xFFFFE3A3},
+    {0xFF0C7F4A, 0xFF03301C, 0xFFC6D93F, 0xFFEFF7B0},
+  };
+
+  static int[] cardColors(int style) { return CARD_COLORS[Math.max(0, Math.min(CARD_COLORS.length - 1, style))]; }
 
   final class BankCard extends FrameLayout {
-    static final int STYLES = 3;
-    private final int[][] cols = {
-      {0xFF1149B0, 0xFF061A4A, 0xFFF5B71E, 0xFFFFDC7C},
-      {0xFF008A93, 0xFF004650, 0xFFF26A1B, 0xFFFFA65E},
-      {0xFF2E323D, 0xFF08090C, 0xFFAEB5C2, 0xFFEEF1F6},
-    };
+    static final int STYLES = 5;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float radius;
     private final int base1, base2, acc1, acc2;
@@ -662,7 +669,7 @@ final class Ui {
 
     BankCard(int style, float radiusDp) {
       super(act);
-      int[] c = cols[Math.max(0, Math.min(STYLES - 1, style))];
+      int[] c = cardColors(style);
       base1 = c[0]; base2 = c[1]; acc1 = c[2]; acc2 = c[3];
       radius = dp(radiusDp);
       setWillNotDraw(false);

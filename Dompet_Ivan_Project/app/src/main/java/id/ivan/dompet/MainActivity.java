@@ -35,8 +35,8 @@ import java.util.Calendar;
 
 /** Kerangka aplikasi: header, navigasi bawah, tema, kunci PIN, menu pengaturan, dan ekspor/impor berkas. */
 public class MainActivity extends Activity {
-  static final String APP_NAME = "Dompet Ivan v5.0", VERSION = "5.0.2";
-  static final int VERSION_CODE = 9;
+  static final String APP_NAME = "Dompet Ivan v5.1", VERSION = "5.1.0";
+  static final int VERSION_CODE = 10;
   static final int REQ_CSV = 1, REQ_PDF = 2, REQ_BACKUP = 3, REQ_RESTORE = 4, REQ_IMPORT = 5, REQ_TREE = 6, REQ_PNG = 7, REQ_NOTIF = 45;
   static final int TAB_HOME = 0, TAB_INSIGHT = 1, TAB_CONTROL = 2, TAB_PLAN = 3, TAB_PROJECT = 4;
   /** Urutan tampilan di navigasi bawah (nilai tab tetap demi kompatibilitas notifikasi lama). Tombol + di antara posisi 1 dan 2. */
@@ -70,7 +70,7 @@ public class MainActivity extends Activity {
   View navGap, navFab; // dibaca uji UI
   private FrameLayout navWrap, navBar;
   private Ui.Aurora aurora;
-  private TextView avatar;
+  private TextView avatar, bookChip;
   private final ImageView[] navIcons = new ImageView[5];
   private final TextView[] navLabels = new TextView[5];
   private LinearLayout snackBar;
@@ -139,6 +139,7 @@ public class MainActivity extends Activity {
     }
     db.purgeOldTrash();
     db.purgeInbox();
+
     tools.undoUntil(); // menghapus salinan reset yang sudah kedaluwarsa
     runPendingOpen();
     if (AutoBackup.due(this)) {
@@ -146,11 +147,14 @@ public class MainActivity extends Activity {
       new Thread(new Runnable() { public void run() { AutoBackup.runIfDue(app, db); } }).start();
     }
     if (prefs.getBoolean("welcome_fresh", false)) {
-      prefs.edit().putBoolean("welcome_fresh", false).putBoolean("seen_v50", true).putBoolean("seen_v40", true).apply();
+      prefs.edit().putBoolean("welcome_fresh", false).putBoolean("seen_v51", true).putBoolean("seen_v50", true).putBoolean("seen_v40", true).apply();
       handler.postDelayed(new Runnable() { public void run() { forms.welcome(true); } }, 450);
-    } else if (!prefs.getBoolean("seen_v50", false)) {
-      prefs.edit().putBoolean("seen_v50", true).putBoolean("seen_v40", true).putBoolean("seen_v35", true).putBoolean("seen_v3", true).apply();
-      handler.postDelayed(new Runnable() { public void run() { forms.welcome(db.txCount() == 0); } }, 450);
+    } else if (db.flag("ask_owner", false)) {
+      // 5.1: pertanyaan pemilik rencana lama didahulukan; "yang baru" tampil di pembukaan berikutnya.
+      handler.postDelayed(new Runnable() { public void run() { forms.askOwner(); } }, 600);
+    } else if (!prefs.getBoolean("seen_v51", false)) {
+      prefs.edit().putBoolean("seen_v51", true).putBoolean("seen_v50", true).putBoolean("seen_v40", true).putBoolean("seen_v35", true).putBoolean("seen_v3", true).apply();
+      handler.postDelayed(new Runnable() { public void run() { forms.welcome(db.txCountAll() == 0); } }, 450);
     }
   }
 
@@ -197,7 +201,10 @@ public class MainActivity extends Activity {
     String open = i.getStringExtra("open");
     if (open != null && !open.isEmpty()) pendingOpen = open;
     i.removeExtra("open");
-    if (!i.hasExtra("tab")) return false;
+    long book = i.getLongExtra("book", 0);
+    i.removeExtra("book");
+    if (book > 0 && book != Db.book) db.setBook(book);
+    if (!i.hasExtra("tab")) return book > 0;
     tab = Math.max(0, Math.min(4, i.getIntExtra("tab", 0)));
     i.removeExtra("tab");
     if (tab == TAB_CONTROL || tab == TAB_INSIGHT) period = Fmt.cycle(Fmt.today());
@@ -284,6 +291,17 @@ public class MainActivity extends Activity {
     privacyButton = ui.iconButton(hide ? R.drawable.ic_eye_off : R.drawable.ic_eye, ui.text, "Privasi nominal", new Runnable() { public void run() { togglePrivacy(); } });
     top.addView(privacyButton);
     top.addView(ui.iconButton(R.drawable.ic_more, ui.text, "Menu", new Runnable() { public void run() { settingsMenu(); } }));
+
+    // Penanda buku (akun) aktif: semua tab hanya membaca akun ini (5.1). Ketuk untuk pindah akun.
+    bookChip = ui.label("", 12.5f, ui.text);
+    bookChip.setSingleLine(true);
+    bookChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    bookChip.setContentDescription("Pindah akun");
+    ui.pad(bookChip, 12, 6, 12, 6);
+    ui.click(bookChip, new Runnable() { public void run() { bookPicker(); } });
+    LinearLayout.LayoutParams bcp = Ui.lp(Ui.WRAP, Ui.WRAP);
+    bcp.topMargin = ui.dp(8);
+    head.addView(bookChip, bcp);
 
     monthBar = ui.row();
     monthBar.setGravity(Gravity.CENTER);
@@ -440,6 +458,8 @@ public class MainActivity extends Activity {
 
   void render(boolean transition, int dir) {
     forms.invalidate();
+    Model.Account active = db.bookAccount();
+    Notifier.label = active != null && db.accounts(false).size() > 1 ? active.name : "";
     updateHeader();
     updateNav();
     body.removeAllViews();
@@ -485,6 +505,16 @@ public class MainActivity extends Activity {
     monthBar.setVisibility(showMonth && home.results == null ? View.VISIBLE : View.GONE);
     monthLabel.setText(Fmt.cycleName(period) + (period.equals(Fmt.cycle(today)) || Fmt.cycleDay > 1 ? "" : "  ·  ketuk untuk pilih"));
     searchButton.setVisibility(tab == TAB_HOME ? View.VISIBLE : View.GONE);
+    Model.Account x = db.bookAccount();
+    boolean many = db.accounts(false).size() > 1;
+    // Beranda menampilkan buku lewat tumpukan kartu; tab lain lewat chip ini.
+    bookChip.setVisibility(x != null && (tab != TAB_HOME || many) ? View.VISIBLE : View.GONE);
+    if (x != null) {
+      Fmt.Currency c = Db.currencyOf(x);
+      int tint = Ui.cardColors(home.styleOf(x))[0];
+      bookChip.setText((x.icon.isEmpty() ? "💳" : x.icon) + "  " + x.name + "  ·  " + c.flag + " " + c.code + (many ? "  ▾" : ""));
+      bookChip.setBackground(ui.ripple(ui.stroke(Ui.alpha(tint, ui.dark ? 0.32f : 0.12f), Ui.alpha(tint, 0.55f), 50), Ui.alpha(tint, 0.3f)));
+    }
     privacyButton.setImageDrawable(tinted(hide ? R.drawable.ic_eye_off : R.drawable.ic_eye));
   }
 
@@ -492,6 +522,28 @@ public class MainActivity extends Activity {
     android.graphics.drawable.Drawable d = getResources().getDrawable(res, null).mutate();
     d.setTint(ui.text);
     return d;
+  }
+
+  /** Pindah buku (akun) aktif. dir: arah animasi halaman (1 = dari kanan). */
+  void switchBook(long id, int dir) {
+    if (id == Db.book) return;
+    db.setBook(id);
+    home.results = null;
+    render(true, dir);
+    final android.content.Context app = getApplicationContext();
+    new Thread(new Runnable() { public void run() { SaldoWidget.refresh(app); } }).start();
+  }
+
+  void bookPicker() {
+    final Ui.Sheet s = ui.sheet("Pilih akun", "Setiap akun punya laporan, anggaran, dan mata uangnya sendiri");
+    for (final Model.Account x : db.accounts(false)) {
+      Fmt.Currency c = Db.currencyOf(x);
+      s.item(x.icon.isEmpty() ? "💳" : x.icon, x.name + (x.id == Db.book ? "  ✓" : ""), c.flag + " " + c.code + " · " + (hide ? Fmt.masked() : Fmt.rp(x.balance, c)),
+        x.id == Db.book ? ui.primary : ui.blue, new Runnable() { public void run() { s.dismiss(); switchBook(x.id, x.id > Db.book ? 1 : -1); } });
+    }
+    s.secondary("Kelola akun", ui.primary, new Runnable() { public void run() { s.dismiss(); forms.accounts(); } });
+    s.primary("+ Akun baru", ui.primary, new Runnable() { public void run() { s.dismiss(); forms.accountEdit(null, new Runnable() { public void run() {} }); } });
+    s.show();
   }
 
   private void updateNav() {
@@ -600,7 +652,9 @@ public class MainActivity extends Activity {
     s.item("👛", "Kelola akun & dompet", "Tunai, bank, e-wallet, transfer antar-akun", ui.blue, new Runnable() { public void run() { forms.accounts(); } });
     s.item("🏷️", "Kelola kategori", "Tambah, ubah nama/ikon, hapus", ui.purple, new Runnable() { public void run() { forms.categories(0); } });
     s.item("⚡", "Template transaksi cepat", db.templates().size() + " template", ui.gold, new Runnable() { public void run() { forms.templates(); } });
-    s.item(Fmt.cur.flag, "Mata uang", DataTools.label(Fmt.cur), ui.green, new Runnable() { public void run() { tools.currencyMenu(); } });
+    Model.Account book = db.bookAccount();
+    s.item(Fmt.cur.flag, "Mata uang akun " + (book == null ? "ini" : book.name), DataTools.label(Fmt.cur), ui.green, new Runnable() { public void run() { tools.currencyMenu(); } });
+    s.item("💱", "Kurs & total kekayaan", "Mata uang utama " + Fmt.base.code + " · kurs diisi sendiri, tanpa internet", ui.gold, new Runnable() { public void run() { forms.rates(null); } });
     s.item("📆", "Awal bulan keuangan", DataTools.cycleLabel(), ui.blue, new Runnable() { public void run() { tools.cycleMenu(); } });
     long trash = db.trashCount();
     long inbox = db.inboxCount();

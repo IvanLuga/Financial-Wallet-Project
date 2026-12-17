@@ -74,16 +74,10 @@ final class Plan {
     c.addView(m);
   }
 
-  long pickAccountDefault() { return db.settingLong("default_account", 1); }
+  long pickAccountDefault() { return Db.book; }
 
-  /** Memilih akun bila lebih dari satu; langsung memanggil done bila hanya satu. */
-  void chooseAccount(String title, final Forms.Str done) {
-    ArrayList<Account> list = db.accounts(false);
-    if (list.size() <= 1) { done.on(list.isEmpty() ? "1" : Long.toString(list.get(0).id)); return; }
-    final Ui.Sheet s = ui.sheet(title, "Pilih akun sumber/tujuan");
-    for (final Account x : list) s.item(x.icon, x.name, a.money(x.balance), ui.blue, new Runnable() { public void run() { done.on(Long.toString(x.id)); } });
-    s.show();
-  }
+  /** 5.1: tagihan & utang milik buku aktif, jadi pembayarannya selalu dari/ke akun ini (mata uangnya sama). */
+  void chooseAccount(String title, final Forms.Str done) { done.on(Long.toString(Db.book)); }
 
   // ======================= Tagihan =======================
 
@@ -300,7 +294,8 @@ final class Plan {
         accRow.removeAllViews();
         addChip(accRow, "Tidak ditautkan", acc[0] == 0, new Runnable() { public void run() { acc[0] = 0; fillAcc[0].run(); } });
         for (final Account x : db.accounts(false)) {
-          if (taken.contains(x.id)) continue;
+          // Saldo akun tertaut = kemajuan target, jadi mata uangnya harus sama dengan buku target ini.
+          if (taken.contains(x.id) || !Db.currencyOf(x).code.equals(Fmt.cur.code)) continue;
           addChip(accRow, (x.icon.isEmpty() ? "" : x.icon + " ") + x.name, acc[0] == x.id, new Runnable() { public void run() { acc[0] = x.id; fillAcc[0].run(); } });
         }
         accHint.setText(acc[0] == 0
@@ -352,10 +347,9 @@ final class Plan {
     Tx t = new Tx();
     t.type = Model.TRANSFER;
     t.date = Fmt.today();
-    long other = 0;
-    long def = db.settingLong("default_account", 1);
-    for (Account x : db.accounts(false)) if (x.id != g.account && (other == 0 || x.id == def)) other = x.id;
-    if (withdraw) { t.account = g.account; t.toAccount = other; } else { t.account = other == 0 ? 1 : other; t.toAccount = g.account; }
+    if (g.account == Db.book) { a.toast("Target ini tertaut ke akun yang sedang dilihat"); return; }
+    // 5.1: setor = kirim dari akun ini ke akun target; tarik = terima dari akun target ke akun ini.
+    if (withdraw) { t.account = g.account; t.toAccount = Db.book; } else { t.account = Db.book; t.toAccount = g.account; }
     t.note = (withdraw ? "Tarik dari target " : "Setor target ") + g.name;
     a.forms.tx(t);
   }
@@ -614,7 +608,7 @@ final class Plan {
     db.setWishStatus(w.id, 1);
     Tx t = new Tx();
     t.date = Fmt.today(); t.type = Model.EXPENSE; t.amount = w.price; t.cat = "Belanja"; t.note = w.name;
-    t.account = db.settingLong("default_account", 1);
+    t.account = Db.book;
     a.render(false);
     a.forms.tx(t);
     a.toast("Periksa lalu simpan transaksinya");

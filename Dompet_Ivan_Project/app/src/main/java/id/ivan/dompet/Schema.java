@@ -8,8 +8,8 @@ package id.ivan.dompet;
 final class Schema {
   private Schema() {}
 
-  static final int DB_VERSION = 6;
-  static final int BACKUP_SCHEMA = 6;
+  static final int DB_VERSION = 7;
+  static final int BACKUP_SCHEMA = 7;
 
   /** Versi 1 (Dompet 1.x). */
   static final String[] V1 = {
@@ -63,6 +63,29 @@ final class Schema {
     "ALTER TABLE budgets ADD COLUMN rollover INTEGER NOT NULL DEFAULT 0",
     "CREATE TABLE inbox(id INTEGER PRIMARY KEY AUTOINCREMENT,created TEXT NOT NULL,date TEXT NOT NULL,source TEXT NOT NULL,type INTEGER NOT NULL,amount INTEGER NOT NULL,note TEXT NOT NULL,raw TEXT NOT NULL DEFAULT '',fp TEXT NOT NULL,status INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX idx_inbox_fp ON inbox(fp)"
+  };
+
+  /**
+   * Versi 7 (Dompet Ivan 5.1): setiap akun adalah buku tersendiri dengan mata uangnya sendiri. Rencana (anggaran,
+   * tagihan, target, utang, wishlist) milik satu buku; data lama dipasang ke akun utama (book 1). Transfer antar
+   * mata uang menyimpan nominal yang diterima (to_amount). Indeks baru untuk query per buku.
+   */
+  static final String[] V7 = {
+    "ALTER TABLE accounts ADD COLUMN currency TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE accounts ADD COLUMN card INTEGER NOT NULL DEFAULT -1",
+    "ALTER TABLE tx ADD COLUMN to_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE trash ADD COLUMN to_amount INTEGER NOT NULL DEFAULT 0",
+    "CREATE TABLE budgets_v7(book INTEGER NOT NULL DEFAULT 1,period TEXT NOT NULL,category TEXT NOT NULL,lim INTEGER NOT NULL,rollover INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(book,period,category))",
+    "INSERT INTO budgets_v7(book,period,category,lim,rollover) SELECT 1,period,category,lim,rollover FROM budgets",
+    "DROP TABLE budgets",
+    "ALTER TABLE budgets_v7 RENAME TO budgets",
+    "ALTER TABLE bills ADD COLUMN book INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE goals ADD COLUMN book INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE debts ADD COLUMN book INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE wishes ADD COLUMN book INTEGER NOT NULL DEFAULT 1",
+    "DROP INDEX IF EXISTS idx_tx_account",
+    "CREATE INDEX idx_tx_book ON tx(account,date)",
+    "CREATE INDEX idx_tx_to ON tx(to_account)"
   };
 
   static final String[] EXP = {"Makan & minum", "Transportasi", "Belanja", "Tagihan", "Kesehatan", "Pendidikan", "Hiburan", "Lainnya"};

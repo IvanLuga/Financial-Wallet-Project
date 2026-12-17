@@ -8,13 +8,14 @@ final class Model {
   static final String TRANSFER_CAT = "Transfer";
 
   static final class Tx {
-    long id, amount, account = 1, toAccount;
+    /** toAmount (5.1) = nominal yang diterima akun tujuan transfer dalam mata uangnya; 0 = sama dengan amount. */
+    long id, amount, account = 1, toAccount, toAmount;
     int type;
     String date = "", cat = "", note = "";
 
     Tx copy() {
       Tx t = new Tx();
-      t.id = id; t.amount = amount; t.account = account; t.toAccount = toAccount;
+      t.id = id; t.amount = amount; t.account = account; t.toAccount = toAccount; t.toAmount = toAmount;
       t.type = type; t.date = date; t.cat = cat; t.note = note;
       return t;
     }
@@ -87,7 +88,11 @@ final class Model {
 
   static final class Template { long id, amount, account = 1; int type; String name, cat, note; }
 
-  static final class Account { long id; String name, icon; int color; boolean archived; long balance; }
+  /** currency (5.1) = kode mata uang akun; card = gaya kartu 3D (-1 = bawaan). Saldo dalam mata uang akun. */
+  static final class Account { long id; String name, icon, currency = ""; int color, card = -1; boolean archived; long balance; }
+
+  /** Nominal transfer yang masuk ke akun tujuan (dalam mata uang tujuan). */
+  static long received(Tx t) { return t.toAmount > 0 ? t.toAmount : t.amount; }
 
   /** direction 0 = saya berutang ke orang lain, 1 = orang lain berutang ke saya. */
   static final class Debt { long id, amount, paid; int direction; String person, due = "", note = "", created; }

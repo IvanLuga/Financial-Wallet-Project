@@ -61,7 +61,8 @@ public class SaldoWidget extends AppWidgetProvider {
       boolean show = showAmounts(c);
       long total = db.total() - db.totalSaved();
       v.setTextViewText(R.id.w_balance, show ? Fmt.rp(total) : Fmt.masked());
-      v.setTextViewText(R.id.w_title, "Dompet Ivan · tersedia");
+      Model.Account acc = db.bookAccount();
+      v.setTextViewText(R.id.w_title, (acc == null ? "Dompet Ivan" : acc.name) + " · tersedia");
       String safe = "";
       if (db.txCount() > 0) {
         try {
@@ -107,7 +108,7 @@ public class SaldoWidget extends AppWidgetProvider {
       t = new Tx();
       t.date = Fmt.today(); t.type = tp.type; t.amount = tp.amount; t.cat = tp.cat; t.note = tp.note == null ? "" : tp.note;
       Model.Account acc = db.account(tp.account);
-      t.account = acc == null || acc.archived ? 1 : tp.account;
+      t.account = acc == null || acc.archived ? Db.book : tp.account;
       t.id = db.put(t);
       if (t.type == Model.EXPENSE) Control.afterExpense(c, db, t);
     } finally { db.close(); }

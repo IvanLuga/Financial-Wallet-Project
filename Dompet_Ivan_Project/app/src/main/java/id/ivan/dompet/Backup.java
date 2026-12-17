@@ -16,7 +16,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Cadangan JSON (schema 1–6 diterima, ekspor schema 6) dan ekspor CSV. */
+/** Cadangan JSON (schema 1–7 diterima, ekspor schema 7) dan ekspor CSV. */
 final class Backup {
   private Backup() {}
 
@@ -27,13 +27,14 @@ final class Backup {
     root.put("schema", Schema.BACKUP_SCHEMA);
     root.put("app", "Dompet Ivan");
     root.put("version", MainActivity.VERSION);
-    root.put("currency", Fmt.cur.code);
+    root.put("currency", Fmt.base.code);
     root.put("exported_at", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(new Date()));
     JSONArray tx = new JSONArray();
-    for (Tx t : db.all()) {
+    for (Tx t : db.queryAll(null, null, null)) {
       JSONObject o = new JSONObject();
       o.put("date", t.date); o.put("type", t.type); o.put("amount", t.amount); o.put("category", t.cat); o.put("note", t.note);
       o.put("account", t.account); o.put("to_account", t.toAccount);
+      if (t.toAmount > 0) o.put("to_amount", t.toAmount);
       tx.put(o);
     }
     root.put("transactions", tx);
@@ -88,7 +89,7 @@ final class Backup {
             String m = o.getString("period"), cat = o.getString("category");
             long lim = o.getLong("lim");
             check(m.matches("\\d{4}-\\d{2}") && text(cat, 80, false) && amountOk(lim), "Anggaran");
-            v.put("period", m); v.put("category", cat); v.put("lim", lim); v.put("rollover", o.optInt("rollover", 0) != 0 ? 1 : 0);
+            v.put("period", m); v.put("category", cat); v.put("lim", lim); v.put("rollover", o.optInt("rollover", 0) != 0 ? 1 : 0); v.put("book", book(o));
             break;
           }
           case "bills": {
@@ -96,7 +97,7 @@ final class Backup {
             String nm = o.getString("name"), kind = o.getString("kind"), due = o.getString("due");
             int cycles = o.getInt("cycles"), paid = o.getInt("paid"), anchor = o.optInt("anchor", 0), freq = o.optInt("freq", 0);
             check(Model.Bill.validFreq(freq) && anchor >= 0 && anchor <= 31 && id > 0 && text(nm, 60, false) && amountOk(amount) && Fmt.validIso(due) && cycles >= 0 && cycles <= 600 && paid >= 0 && paid <= 600 && text(kind, 30, true), "Tagihan");
-            v.put("id", id); v.put("name", nm); v.put("kind", kind); v.put("amount", amount); v.put("due", due); v.put("cycles", cycles); v.put("paid", paid); v.put("anchor", anchor); v.put("freq", freq);
+            v.put("id", id); v.put("name", nm); v.put("kind", kind); v.put("amount", amount); v.put("due", due); v.put("cycles", cycles); v.put("paid", paid); v.put("anchor", anchor); v.put("freq", freq); v.put("book", book(o));
             break;
           }
           case "goals": {
@@ -104,7 +105,7 @@ final class Backup {
             String nm = o.getString("name"), deadline = o.optString("deadline", "");
             long acc = o.optLong("account", 0);
             check(id > 0 && amountOk(target) && text(nm, 60, false) && (deadline.isEmpty() || Fmt.validIso(deadline)) && acc >= 0, "Target");
-            v.put("id", id); v.put("name", nm); v.put("target", target); v.put("deadline", deadline); v.put("account", acc);
+            v.put("id", id); v.put("name", nm); v.put("target", target); v.put("deadline", deadline); v.put("account", acc); v.put("book", book(o));
             break;
           }
           case "contributions": {
@@ -132,8 +133,11 @@ final class Backup {
           case "accounts": {
             long id = o.getLong("id");
             String name = o.getString("name"), icon = o.optString("icon", "");
-            check(id > 0 && text(name, 40, false) && icon.length() <= 16, "Akun");
+            String cur = o.optString("currency", "");
+            int card = o.optInt("card", -1);
+            check(id > 0 && text(name, 40, false) && icon.length() <= 16 && (cur.isEmpty() || Fmt.currency(cur).code.equals(cur)) && card >= -1 && card < 16, "Akun");
             v.put("id", id); v.put("name", name); v.put("icon", icon); v.put("color", o.optInt("color", 0)); v.put("archived", o.optInt("archived", 0) != 0 ? 1 : 0);
+            v.put("currency", cur); v.put("card", card);
             accountIds.add(id);
             break;
           }
@@ -142,7 +146,7 @@ final class Backup {
             int dir = o.getInt("direction");
             String person = o.getString("person"), due = o.optString("due", ""), note = o.optString("note", ""), created = o.optString("created", Fmt.today());
             check(id > 0 && amountOk(amount) && paid >= 0 && paid <= amount && (dir == 0 || dir == 1) && text(person, 60, false) && (due.isEmpty() || Fmt.validIso(due)) && text(note, 160, true) && Fmt.validIso(created), "Utang/piutang");
-            v.put("id", id); v.put("person", person); v.put("direction", dir); v.put("amount", amount); v.put("paid", paid); v.put("due", due); v.put("note", note); v.put("created", created);
+            v.put("id", id); v.put("person", person); v.put("direction", dir); v.put("amount", amount); v.put("paid", paid); v.put("due", due); v.put("note", note); v.put("created", created); v.put("book", book(o));
             break;
           }
           case "wishes": {
@@ -150,16 +154,17 @@ final class Backup {
             int status = o.optInt("status", 0);
             String name = o.getString("name"), created = o.optString("created", Fmt.today()), ready = o.getString("ready"), note = o.optString("note", "");
             check(id > 0 && amountOk(price) && status >= 0 && status <= 2 && text(name, 60, false) && Fmt.validIso(created) && Fmt.validIso(ready) && text(note, 160, true), "Wishlist");
-            v.put("id", id); v.put("name", name); v.put("price", price); v.put("created", created); v.put("ready", ready); v.put("status", status); v.put("note", note);
+            v.put("id", id); v.put("name", name); v.put("price", price); v.put("created", created); v.put("ready", ready); v.put("status", status); v.put("note", note); v.put("book", book(o));
             break;
           }
           case "trash": {
-            long id = o.getLong("id"), amount = o.getLong("amount"), acc = o.optLong("account", 1), to = o.optLong("to_account", 0);
+            long id = o.getLong("id"), amount = o.getLong("amount"), acc = o.optLong("account", 1), to = o.optLong("to_account", 0), toAmount = o.optLong("to_amount", 0);
             int type = o.getInt("type");
+            check(toAmount >= 0 && toAmount <= Fmt.MAX_AMOUNT, "Tempat sampah");
             String deleted = o.getString("deleted"), date = o.getString("date"), cat = o.getString("category"), note = o.optString("note", "");
             check(id > 0 && Fmt.validIso(deleted) && Fmt.validIso(date) && type >= 0 && type <= 2 && amountOk(amount) && text(cat, 80, false) && text(note, 160, true) && acc > 0 && to >= 0, "Tempat sampah");
             v.put("id", id); v.put("deleted", deleted); v.put("date", date); v.put("type", type); v.put("amount", amount);
-            v.put("category", cat); v.put("note", note); v.put("account", acc); v.put("to_account", to);
+            v.put("category", cat); v.put("note", note); v.put("account", acc); v.put("to_account", to); v.put("to_amount", toAmount);
             break;
           }
           case "inbox": {
@@ -195,6 +200,8 @@ final class Backup {
       t.cat = o.getString("category"); t.note = o.optString("note", "");
       t.account = schema >= 4 ? o.optLong("account", 1) : 1;
       t.toAccount = schema >= 4 ? o.optLong("to_account", 0) : 0;
+      t.toAmount = o.optLong("to_amount", 0);
+      check(t.toAmount >= 0 && t.toAmount <= Fmt.MAX_AMOUNT, "Transaksi ke-" + (j + 1));
       int maxType = schema >= 4 ? 2 : 1;
       check(Fmt.validIso(t.date) && t.type >= 0 && t.type <= maxType && amountOk(t.amount) && text(t.cat, 80, false) && text(t.note, 160, true), "Transaksi ke-" + (j + 1));
       if (!accountIds.contains(t.account)) t.account = 1;
@@ -211,7 +218,7 @@ final class Backup {
       for (Tx t : list) {
         ContentValues v = new ContentValues();
         v.put("date", t.date); v.put("type", t.type); v.put("amount", t.amount); v.put("category", t.cat); v.put("note", t.note);
-        v.put("account", t.account); v.put("to_account", t.toAccount);
+        v.put("account", t.account); v.put("to_account", t.toAccount); v.put("to_amount", t.type == Model.TRANSFER ? t.toAmount : 0);
         d.insertOrThrow("tx", null, v);
       }
       for (int i = 0; i < TABLES.length; i++)
@@ -220,11 +227,19 @@ final class Backup {
       d.execSQL("INSERT OR IGNORE INTO accounts(id,name,icon,color,archived) VALUES(1,'Dompet utama','👛',0,0)");
       Db.seedCategories(d);
       Db.seedIcons(d);
+      // Rencana yang menunjuk akun yang tidak ada dipasang ke akun utama; cadangan lama (schema < 7) diadopsi.
+      ContentValues main = new ContentValues();
+      main.put("book", 1);
+      for (String t : Db.PLAN_TABLES) d.updateWithOnConflict(t, main, "book NOT IN (SELECT id FROM accounts)", null, SQLiteDatabase.CONFLICT_REPLACE);
+      Db.adoptLegacy(d);
       d.setTransactionSuccessful();
     } finally { d.endTransaction(); }
     db.reloaded();
     return list.size();
   }
+
+  /** Buku pemilik rencana; cadangan sebelum 5.1 tidak punya kolom ini (milik akun utama). */
+  private static long book(JSONObject o) { return Math.max(1, o.optLong("book", 1)); }
 
   private static String name(java.util.Map<Long, String> names, long id) {
     String n = names.get(id);
@@ -245,7 +260,8 @@ final class Backup {
     s.append("Pemasukan;").append(Fmt.plain(r.income)).append("\r\n");
     s.append("Pengeluaran;").append(Fmt.plain(r.expense)).append("\r\n");
     s.append("Arus bersih;").append(Fmt.plain(r.net)).append("\r\n");
-    s.append("Saldo keseluruhan saat ekspor;").append(Fmt.plain(db.total())).append("\r\n\r\n");
+    s.append("Akun;").append(esc(db.accountName(Db.book))).append("\r\n");
+    s.append("Saldo akun saat ekspor;").append(Fmt.plain(db.total())).append("\r\n\r\n");
     s.append("Kategori pengeluaran;Jumlah (").append(code).append(");Porsi\r\n");
     for (java.util.Map.Entry<String, Long> e : r.byCat.entrySet())
       s.append(esc(e.getKey())).append(';').append(Fmt.plain(e.getValue())).append(';').append(r.expense == 0 ? "0%" : Fmt.pct((double) e.getValue() / r.expense)).append("\r\n");
@@ -256,7 +272,7 @@ final class Backup {
       s.append(t.date).append(';').append(t.type == 1 ? "Pemasukan" : t.type == 0 ? "Pengeluaran" : "Transfer").append(';')
         .append(esc(t.cat)).append(';').append(esc(name(names, t.account))).append(';')
         .append(t.type == Model.TRANSFER ? esc(name(names, t.toAccount)) : "").append(';')
-        .append(esc(t.note)).append(';').append(Fmt.plain(t.amount)).append("\r\n");
+        .append(esc(t.note)).append(';').append(Fmt.plain(t.type == Model.TRANSFER && t.toAccount == Db.book ? Model.received(t) : t.amount)).append("\r\n");
     }
     return s.toString();
   }

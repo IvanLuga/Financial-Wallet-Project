@@ -3,6 +3,7 @@ package id.ivan.dompet;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
+import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import id.ivan.dompet.Model.Account;
@@ -31,6 +32,8 @@ final class Db extends SQLiteOpenHelper {
     upgradeTo4(d);
     exec(d, Schema.V5);
     exec(d, Schema.V6);
+    exec(d, Schema.V7);
+    adoptLegacy(d);
   }
 
   @Override public void onUpgrade(SQLiteDatabase d, int old, int now) {
@@ -39,6 +42,7 @@ final class Db extends SQLiteOpenHelper {
     if (old < 4) upgradeTo4(d);
     if (old < 5) exec(d, Schema.V5);
     if (old < 6) exec(d, Schema.V6);
+    if (old < 7) { exec(d, Schema.V7); adoptLegacy(d); }
   }
 
   /**
@@ -47,9 +51,27 @@ final class Db extends SQLiteOpenHelper {
    */
   @Override public void onOpen(SQLiteDatabase d) { applySettings(d); }
 
+  /**
+   * Buku aktif (5.1): id akun yang sedang dilihat. Semua query transaksi, rencana, dan pengaturan nominal dibatasi
+   * ke buku ini, dan Fmt.cur = mata uang akun ini. Statis seperti Fmt.cur (satu proses = satu buku aktif).
+   */
+  static long book = 1;
+
+  private static String str(SQLiteDatabase d, String key, String def) {
+    Cursor c = d.rawQuery("SELECT value FROM settings WHERE key=?", new String[]{key});
+    try { return c.moveToFirst() ? c.getString(0) : def; } finally { c.close(); }
+  }
+
   static void applySettings(SQLiteDatabase d) {
-    Cursor c = d.rawQuery("SELECT value FROM settings WHERE key='currency'", null);
-    try { Fmt.setCurrency(c.moveToFirst() ? c.getString(0) : "IDR"); } finally { c.close(); }
+    Fmt.base = Fmt.currency(str(d, "currency", "IDR"));
+    long want = 1;
+    try { want = Long.parseLong(str(d, "book", "1")); } catch (NumberFormatException ignored) {}
+    // Buku yang diminta bila masih aktif; bila tidak (dihapus/diarsipkan), akun aktif pertama.
+    Cursor c = d.rawQuery("SELECT id,currency FROM accounts WHERE archived=0 ORDER BY id=? DESC,id LIMIT 1", new String[]{Long.toString(want)});
+    try {
+      if (c.moveToFirst()) { book = c.getLong(0); Fmt.setCurrency(c.getString(1).isEmpty() ? Fmt.base.code : c.getString(1)); }
+      else { book = 1; Fmt.cur = Fmt.base; }
+    } finally { c.close(); }
     c = d.rawQuery("SELECT value FROM settings WHERE key='cycle_day'", null);
     int day = 1;
     try { if (c.moveToFirst()) day = Integer.parseInt(c.getString(0)); } catch (NumberFormatException ignored) {} finally { c.close(); }
@@ -60,6 +82,25 @@ final class Db extends SQLiteOpenHelper {
   void reloaded() { iconCache.clear(); applySettings(getReadableDatabase()); }
 
   private static void exec(SQLiteDatabase d, String[] sql) { for (String s : sql) d.execSQL(s); }
+
+  /**
+   * 5.1: data dari versi bermata uang tunggal. Akun tanpa mata uang memakai mata uang lama; pengaturan nominal
+   * (batas kontrol, simulasi, …) dipindah ke buku akun utama. Bila ada lebih dari satu akun dan ada rencana lama,
+   * pengguna ditanya sekali milik akun mana (MainActivity, kunci "ask_owner"). Aman dipanggil berulang.
+   */
+  static void adoptLegacy(SQLiteDatabase d) {
+    d.execSQL("UPDATE accounts SET currency=? WHERE currency=''", new Object[]{str(d, "currency", "IDR")});
+    ArrayList<String> keys = new ArrayList<>();
+    Cursor c = d.rawQuery("SELECT key FROM settings", null);
+    try { while (c.moveToNext()) if (Books.scoped(c.getString(0))) keys.add(c.getString(0)); } finally { c.close(); }
+    for (String k : keys) {
+      d.execSQL("INSERT OR IGNORE INTO settings(key,value) SELECT ?,value FROM settings WHERE key=?", new Object[]{Books.prefix(1) + k, k});
+      d.delete("settings", "key=?", new String[]{k});
+    }
+    long accounts = DatabaseUtils.longForQuery(d, "SELECT COUNT(*) FROM accounts WHERE archived=0", null);
+    long plans = DatabaseUtils.longForQuery(d, "SELECT (SELECT COUNT(*) FROM budgets)+(SELECT COUNT(*) FROM bills)+(SELECT COUNT(*) FROM goals)+(SELECT COUNT(*) FROM debts)+(SELECT COUNT(*) FROM wishes)", null);
+    if (accounts > 1 && (plans > 0 || !keys.isEmpty())) d.execSQL("INSERT OR REPLACE INTO settings(key,value) VALUES('ask_owner','1')");
+  }
 
   private void upgradeTo3(SQLiteDatabase d) { exec(d, Schema.V3); seedCategories(d); }
 
@@ -185,18 +226,32 @@ final class Db extends SQLiteOpenHelper {
 
   // ---------------- Akun ----------------
 
+  private ArrayList<Account> accCache;
+  private String accStamp = "";
+
+  /**
+   * Penanda perubahan data: total_changes() berubah pada setiap tulis lewat koneksi ini, data_version berubah bila
+   * koneksi lain (widget, alarm) menulis. Saldo akun hanya dihitung ulang bila salah satunya berubah (5.1).
+   */
+  private String stamp() {
+    return scalar("SELECT total_changes()") + "/" + scalar("PRAGMA data_version");
+  }
+
+  /** Semua akun dengan saldo dalam mata uang masing-masing (di-cache; jangan mengubah objek hasilnya). */
   ArrayList<Account> accounts(boolean includeArchived) {
+    String st = stamp();
+    if (accCache == null || !st.equals(accStamp)) { accCache = loadAccounts(); accStamp = st; }
+    if (includeArchived) return new ArrayList<>(accCache);
+    ArrayList<Account> out = new ArrayList<>();
+    for (Account x : accCache) if (!x.archived) out.add(x);
+    return out;
+  }
+
+  private ArrayList<Account> loadAccounts() {
     HashMap<Long, Long> bal = new HashMap<>();
-    Cursor c = getReadableDatabase().rawQuery("SELECT account,type,SUM(amount) FROM tx GROUP BY account,type", null);
-    try {
-      while (c.moveToNext()) {
-        long id = c.getLong(0), s = c.getLong(2);
-        int type = c.getInt(1);
-        Long old = bal.get(id);
-        bal.put(id, (old == null ? 0 : old) + (type == Model.INCOME ? s : -s));
-      }
-    } finally { c.close(); }
-    c = getReadableDatabase().rawQuery("SELECT to_account,SUM(amount) FROM tx WHERE type=2 GROUP BY to_account", null);
+    Cursor c = getReadableDatabase().rawQuery("SELECT account,SUM(CASE type WHEN 1 THEN amount ELSE -amount END) FROM tx GROUP BY account", null);
+    try { while (c.moveToNext()) bal.put(c.getLong(0), c.getLong(1)); } finally { c.close(); }
+    c = getReadableDatabase().rawQuery("SELECT to_account,SUM(CASE WHEN to_amount>0 THEN to_amount ELSE amount END) FROM tx WHERE type=2 GROUP BY to_account", null);
     try {
       while (c.moveToNext()) {
         Long old = bal.get(c.getLong(0));
@@ -204,11 +259,12 @@ final class Db extends SQLiteOpenHelper {
       }
     } finally { c.close(); }
     ArrayList<Account> out = new ArrayList<>();
-    c = getReadableDatabase().query("accounts", new String[]{"id", "name", "icon", "color", "archived"}, includeArchived ? null : "archived=0", null, null, null, "id");
+    c = getReadableDatabase().query("accounts", new String[]{"id", "name", "icon", "color", "archived", "currency", "card"}, null, null, null, null, "id");
     try {
       while (c.moveToNext()) {
         Account x = new Account();
         x.id = c.getLong(0); x.name = c.getString(1); x.icon = c.getString(2); x.color = c.getInt(3); x.archived = c.getInt(4) != 0;
+        x.currency = c.getString(5); x.card = c.getInt(6);
         Long b = bal.get(x.id);
         x.balance = b == null ? 0 : b;
         out.add(x);
@@ -224,38 +280,127 @@ final class Db extends SQLiteOpenHelper {
 
   String accountName(long id) { Account x = account(id); return x == null ? "Akun #" + id : x.name; }
 
-  long putAccount(long id, String name, String icon) {
+  static Fmt.Currency currencyOf(Account x) { return x == null || x.currency.isEmpty() ? Fmt.base : Fmt.currency(x.currency); }
+
+  Fmt.Currency currencyOf(long id) { return currencyOf(account(id)); }
+
+  Account bookAccount() { return account(book); }
+
+  /** Pindah buku untuk sementara (tidak disimpan), mis. pengecekan latar belakang per akun. */
+  void useBook(long id) {
+    Account x = account(id);
+    if (x == null) return;
+    book = id;
+    Fmt.setCurrency(currencyOf(x).code);
+  }
+
+  /** Pindah buku aktif dan mengingatnya. */
+  void setBook(long id) { if (account(id) == null) return; set("book", id); useBook(id); }
+
+  /** @param currency kode mata uang, hanya untuk akun baru (akun lama diganti lewat changeCurrency). */
+  long putAccount(long id, String name, String icon, String currency) {
     ContentValues v = new ContentValues();
     v.put("name", name); v.put("icon", icon);
-    if (id == 0) return getWritableDatabase().insertOrThrow("accounts", null, v);
+    if (id == 0) {
+      v.put("currency", currency == null || currency.isEmpty() ? Fmt.base.code : currency);
+      // Gaya kartu bergiliran agar akun baru langsung berbeda dari yang lain.
+      v.put("card", (int) (scalar("SELECT COUNT(*) FROM accounts") % Ui.BankCard.STYLES));
+      return getWritableDatabase().insertOrThrow("accounts", null, v);
+    }
     getWritableDatabase().update("accounts", v, "id=?", a(id));
     return id;
   }
 
-  /** Akun tanpa transaksi dihapus; akun yang punya riwayat hanya diarsipkan. Akun utama tidak bisa dihapus. */
+  void setCard(long id, int style) { ContentValues v = new ContentValues(); v.put("card", style); getWritableDatabase().update("accounts", v, "id=?", a(id)); }
+
+  /** Tabel rencana milik buku (kolom book). Template memakai kolom account. */
+  static final String[] PLAN_TABLES = {"budgets", "bills", "goals", "debts", "wishes"};
+
+  /**
+   * Akun tanpa transaksi dihapus beserta rencana & pengaturan bukunya; akun yang punya riwayat hanya diarsipkan
+   * (rencananya tetap ada bila diaktifkan lagi). Akun utama tidak bisa dihapus.
+   */
   boolean removeAccount(long id) {
     if (id == 1) return false;
     long used = scalar("SELECT COUNT(*) FROM tx WHERE account=? OR to_account=?", a(id, id));
-    if (used == 0) getWritableDatabase().delete("accounts", "id=?", a(id));
-    else { ContentValues v = new ContentValues(); v.put("archived", 1); getWritableDatabase().update("accounts", v, "id=?", a(id)); }
-    getWritableDatabase().delete("settings", "key=?", a("default_account_" + id));
+    SQLiteDatabase d = getWritableDatabase();
+    d.beginTransaction();
+    try {
+      if (used == 0) {
+        d.delete("accounts", "id=?", a(id));
+        d.delete("contributions", "goal_id IN (SELECT id FROM goals WHERE book=?)", a(id));
+        for (String t : PLAN_TABLES) d.delete(t, "book=?", a(id));
+        d.delete("templates", "account=?", a(id));
+        d.delete("settings", "key GLOB ?", a(Books.prefix(id) + "*"));
+        d.execSQL("UPDATE goals SET account=0 WHERE account=?", new Object[]{id});
+      } else { ContentValues v = new ContentValues(); v.put("archived", 1); d.update("accounts", v, "id=?", a(id)); }
+      d.setTransactionSuccessful();
+    } finally { d.endTransaction(); }
+    if (book == id) reloaded();
     return true;
+  }
+
+  /** Memindahkan seluruh rencana & pengaturan buku `from` ke buku `to` (jawaban pertanyaan "data lama milik akun mana"). */
+  void movePlans(long from, long to) {
+    SQLiteDatabase d = getWritableDatabase();
+    d.beginTransaction();
+    try {
+      if (from != to) {
+        ContentValues bv = new ContentValues();
+        bv.put("book", to);
+        for (String t : PLAN_TABLES) d.updateWithOnConflict(t, bv, "book=?", a(from), SQLiteDatabase.CONFLICT_REPLACE);
+        ArrayList<String[]> kv = new ArrayList<>();
+        Cursor c = d.rawQuery("SELECT key,value FROM settings WHERE key GLOB ?", a(Books.prefix(from) + "*"));
+        try { while (c.moveToNext()) kv.add(new String[]{c.getString(0), c.getString(1)}); } finally { c.close(); }
+        for (String[] x : kv) {
+          d.delete("settings", "key=?", a(x[0]));
+          setRaw(d, Books.prefix(to) + x[0].substring(Books.prefix(from).length()), x[1]);
+        }
+      }
+      d.delete("settings", "key='ask_owner'", null);
+      d.setTransactionSuccessful();
+    } finally { d.endTransaction(); }
   }
 
   void unarchiveAccount(long id) { ContentValues v = new ContentValues(); v.put("archived", 0); getWritableDatabase().update("accounts", v, "id=?", a(id)); }
 
   // ---------------- Transaksi ----------------
 
-  private static final String[] TX_COLS = {"id", "date", "type", "amount", "category", "note", "account", "to_account"};
+  private static final String[] TX_COLS = {"id", "date", "type", "amount", "category", "note", "account", "to_account", "to_amount"};
 
   static Tx read(Cursor c) {
     Tx t = new Tx();
     t.id = c.getLong(0); t.date = c.getString(1); t.type = c.getInt(2); t.amount = c.getLong(3);
-    t.cat = c.getString(4); t.note = c.getString(5); t.account = c.getLong(6); t.toAccount = c.getLong(7);
+    t.cat = c.getString(4); t.note = c.getString(5); t.account = c.getLong(6); t.toAccount = c.getLong(7); t.toAmount = c.getLong(8);
     return t;
   }
 
+  /** Transaksi buku aktif: milik akun ini, termasuk transfer masuk dari akun lain. */
+  private static final String MINE = "(account=? OR to_account=?)";
+
+  /** Argumen buku untuk MINE, diikuti argumen tambahan. */
+  private static String[] mine(String... more) {
+    String[] out = new String[2 + (more == null ? 0 : more.length)];
+    out[0] = out[1] = Long.toString(book);
+    if (more != null) System.arraycopy(more, 0, out, 2, more.length);
+    return out;
+  }
+
+  /** Argumen yang diawali id buku (untuk "account=?" atau "book=?"). */
+  private static String[] bk(String... more) {
+    String[] out = new String[1 + (more == null ? 0 : more.length)];
+    out[0] = Long.toString(book);
+    if (more != null) System.arraycopy(more, 0, out, 1, more.length);
+    return out;
+  }
+
+  /** Query transaksi di buku aktif. */
   ArrayList<Tx> query(String where, String[] args, String limit) {
+    return queryAll(where == null ? MINE : MINE + " AND (" + where + ")", mine(args), limit);
+  }
+
+  /** Query transaksi semua akun (cadangan, ekspor). */
+  ArrayList<Tx> queryAll(String where, String[] args, String limit) {
     ArrayList<Tx> out = new ArrayList<>();
     Cursor c = getReadableDatabase().query("tx", TX_COLS, where, args, null, null, "date DESC,id DESC", limit);
     try { while (c.moveToNext()) out.add(read(c)); } finally { c.close(); }
@@ -272,7 +417,7 @@ final class Db extends SQLiteOpenHelper {
   ArrayList<Tx> recent(int n) { return query(null, null, Integer.toString(n)); }
 
   Tx tx(long id) {
-    ArrayList<Tx> l = query("id=?", a(id), null);
+    ArrayList<Tx> l = queryAll("id=?", a(id), null);
     return l.isEmpty() ? null : l.get(0);
   }
 
@@ -283,6 +428,7 @@ final class Db extends SQLiteOpenHelper {
     v.put("note", t.note == null ? "" : t.note);
     v.put("account", t.account <= 0 ? 1 : t.account);
     v.put("to_account", t.type == Model.TRANSFER ? t.toAccount : 0);
+    v.put("to_amount", t.type == Model.TRANSFER ? Math.max(0, t.toAmount) : 0);
     if (t.id <= 0) return getWritableDatabase().insertOrThrow("tx", null, v);
     getWritableDatabase().update("tx", v, "id=?", a(t.id));
     return t.id;
@@ -311,6 +457,7 @@ final class Db extends SQLiteOpenHelper {
       ContentValues v = new ContentValues();
       v.put("deleted", Fmt.today()); v.put("date", t.date); v.put("type", t.type); v.put("amount", t.amount);
       v.put("category", t.cat); v.put("note", t.note == null ? "" : t.note); v.put("account", t.account); v.put("to_account", t.toAccount);
+      v.put("to_amount", t.toAmount);
       long id = d.insertOrThrow("trash", null, v);
       d.delete("tx", "id=?", a(t.id));
       d.setTransactionSuccessful();
@@ -322,13 +469,13 @@ final class Db extends SQLiteOpenHelper {
 
   ArrayList<Trashed> trash() {
     ArrayList<Trashed> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().query("trash", new String[]{"id", "date", "type", "amount", "category", "note", "account", "to_account", "deleted"}, null, null, null, null, "deleted DESC,id DESC", "500");
+    Cursor c = getReadableDatabase().query("trash", new String[]{"id", "date", "type", "amount", "category", "note", "account", "to_account", "to_amount", "deleted"}, null, null, null, null, "deleted DESC,id DESC", "500");
     try {
       while (c.moveToNext()) {
         Trashed x = new Trashed();
         x.tx = read(c);
         x.id = x.tx.id; x.tx.id = 0;
-        x.deleted = c.getString(8);
+        x.deleted = c.getString(9);
         out.add(x);
       }
     } finally { c.close(); }
@@ -346,7 +493,7 @@ final class Db extends SQLiteOpenHelper {
    */
   Tx restoreTrash(long trashId) {
     Trashed found = null;
-    Cursor c = getReadableDatabase().query("trash", new String[]{"id", "date", "type", "amount", "category", "note", "account", "to_account", "deleted"}, "id=?", a(trashId), null, null, null);
+    Cursor c = getReadableDatabase().query("trash", new String[]{"id", "date", "type", "amount", "category", "note", "account", "to_account", "to_amount", "deleted"}, "id=?", a(trashId), null, null, null);
     try { if (c.moveToFirst()) { found = new Trashed(); found.tx = read(c); found.id = trashId; } } finally { c.close(); }
     if (found == null) return null;
     Tx t = found.tx;
@@ -375,28 +522,81 @@ final class Db extends SQLiteOpenHelper {
   /** Menghapus permanen isi tempat sampah yang lebih tua dari TRASH_DAYS hari. */
   int purgeOldTrash() { return getWritableDatabase().delete("trash", "deleted<?", a(Fmt.addDays(Fmt.today(), -TRASH_DAYS))); }
 
-  long txCount() { return scalar("SELECT COUNT(*) FROM tx"); }
+  /** Jumlah transaksi di buku aktif. */
+  long txCount() { return scalar("SELECT COUNT(*) FROM tx WHERE account=? OR to_account=?", mine()); }
 
-  /** Saldo bersih seluruh akun. Transfer tidak mengubah total. */
-  long total() { return scalar("SELECT COALESCE(SUM(CASE WHEN type=1 THEN amount WHEN type=0 THEN -amount ELSE 0 END),0) FROM tx"); }
+  /** Jumlah transaksi semua akun. */
+  long txCountAll() { return scalar("SELECT COUNT(*) FROM tx"); }
 
-  long spent(String from, String to) { return scalar("SELECT COALESCE(SUM(amount),0) FROM tx WHERE type=0 AND date>=? AND date<=?", from, to); }
+  /** Saldo buku (akun) aktif dalam mata uangnya: pemasukan − pengeluaran − transfer keluar + transfer masuk. */
+  long total() { Account x = account(book); return x == null ? 0 : x.balance; }
+
+  /**
+   * Nilai rupiah per 1 unit mata uang (kurs manual; bawaan perkiraan Currency.ref). Hanya dipakai untuk
+   * "Total kekayaan" dan saran nominal transfer antar mata uang, tidak pernah untuk laporan.
+   */
+  double idr(Fmt.Currency c) {
+    if (c.code.equals("IDR")) return 1;
+    try {
+      double v = Double.parseDouble(setting(Books.rateKey(c.code), ""));
+      if (v > 0 && !Double.isInfinite(v)) return v;
+    } catch (NumberFormatException ignored) {}
+    return c.ref;
+  }
+
+  void setIdr(Fmt.Currency c, double v) { if (v > 0 && !Double.isInfinite(v) && !c.code.equals("IDR")) set(Books.rateKey(c.code), Double.toString(v)); }
+
+  /** Kurs 1 unit `from` dalam unit `to` dari kurs manual. */
+  double rate(Fmt.Currency from, Fmt.Currency to) { return Books.rate(idr(from), idr(to)); }
+
+  long convert(long minor, Fmt.Currency from, Fmt.Currency to) { return Books.convert(minor, from, idr(from), to, idr(to)); }
+
+  /** Total kekayaan semua akun aktif dalam mata uang utama (perkiraan dengan kurs manual). */
+  long wealth() {
+    long s = 0;
+    for (Account x : accounts(false)) s += convert(x.balance, currencyOf(x), Fmt.base);
+    return s;
+  }
+
+  /** Mata uang yang dipakai akun aktif selain mata uang utama. */
+  ArrayList<Fmt.Currency> foreignCurrencies() {
+    ArrayList<Fmt.Currency> out = new ArrayList<>();
+    for (Account x : accounts(false)) {
+      Fmt.Currency c = currencyOf(x);
+      if (!c.code.equals(Fmt.base.code) && !out.contains(c)) out.add(c);
+    }
+    return out;
+  }
+
+  /** Transfer antar akun bermata uang berbeda (semua buku), terbaru dulu. */
+  ArrayList<Tx> crossTransfers(int limit) {
+    ArrayList<Tx> out = new ArrayList<>();
+    HashMap<Long, String> cur = new HashMap<>();
+    for (Account x : accounts(true)) cur.put(x.id, currencyOf(x).code);
+    for (Tx t : queryAll("type=2", null, null)) {
+      String f = cur.get(t.account), to = cur.get(t.toAccount);
+      if (f != null && to != null && !f.equals(to)) { out.add(t); if (out.size() >= limit) break; }
+    }
+    return out;
+  }
+
+  long spent(String from, String to) { return scalar("SELECT COALESCE(SUM(amount),0) FROM tx WHERE account=? AND type=0 AND date>=? AND date<=?", bk(from, to)); }
 
   long spentCategory(String category, String period) {
-    return scalar("SELECT COALESCE(SUM(amount),0) FROM tx WHERE type=0 AND category=? AND date>=? AND date<=?", category, Fmt.cycleStart(period), Fmt.cycleEnd(period));
+    return scalar("SELECT COALESCE(SUM(amount),0) FROM tx WHERE account=? AND type=0 AND category=? AND date>=? AND date<=?", bk(category, Fmt.cycleStart(period), Fmt.cycleEnd(period)));
   }
 
   ArrayList<Long> expenseAmounts(String from, String to) {
     ArrayList<Long> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().rawQuery("SELECT amount FROM tx WHERE type=0 AND date>=? AND date<=?", a(from, to));
+    Cursor c = getReadableDatabase().rawQuery("SELECT amount FROM tx WHERE account=? AND type=0 AND date>=? AND date<=?", bk(from, to));
     try { while (c.moveToNext()) out.add(c.getLong(0)); } finally { c.close(); }
     return out;
   }
 
-  int recordedDays(String from, String to) { return (int) scalar("SELECT COUNT(DISTINCT date) FROM tx WHERE date>=? AND date<=?", from, to); }
+  int recordedDays(String from, String to) { return (int) scalar("SELECT COUNT(DISTINCT date) FROM tx WHERE (account=? OR to_account=?) AND date>=? AND date<=?", mine(from, to)); }
 
   String firstDate() {
-    Cursor c = getReadableDatabase().rawQuery("SELECT MIN(date) FROM tx", null);
+    Cursor c = getReadableDatabase().rawQuery("SELECT MIN(date) FROM tx WHERE account=? OR to_account=?", mine());
     try { return c.moveToFirst() && !c.isNull(0) ? c.getString(0) : null; } finally { c.close(); }
   }
 
@@ -421,7 +621,7 @@ final class Db extends SQLiteOpenHelper {
 
   int streak() {
     HashSet<String> dates = new HashSet<>();
-    Cursor c = getReadableDatabase().rawQuery("SELECT DISTINCT date FROM tx WHERE date>=?", a(Fmt.addDays(Fmt.today(), -400)));
+    Cursor c = getReadableDatabase().rawQuery("SELECT DISTINCT date FROM tx WHERE (account=? OR to_account=?) AND date>=?", mine(Fmt.addDays(Fmt.today(), -400)));
     try { while (c.moveToNext()) dates.add(c.getString(0)); } finally { c.close(); }
     String d = Fmt.today();
     if (!dates.contains(d)) d = Fmt.addDays(d, -1);
@@ -444,7 +644,7 @@ final class Db extends SQLiteOpenHelper {
 
   private ArrayList<Budget> rawBudgets(String period) {
     ArrayList<Budget> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().query("budgets", new String[]{"period", "category", "lim", "rollover"}, "period=?", a(period), null, null, "category");
+    Cursor c = getReadableDatabase().query("budgets", new String[]{"period", "category", "lim", "rollover"}, "book=? AND period=?", bk(period), null, null, "category");
     try {
       while (c.moveToNext()) {
         Budget b = new Budget();
@@ -475,11 +675,11 @@ final class Db extends SQLiteOpenHelper {
 
   void putBudget(String period, String cat, long limit, boolean rollover) {
     ContentValues v = new ContentValues();
-    v.put("period", period); v.put("category", cat); v.put("lim", limit); v.put("rollover", rollover ? 1 : 0);
+    v.put("book", book); v.put("period", period); v.put("category", cat); v.put("lim", limit); v.put("rollover", rollover ? 1 : 0);
     getWritableDatabase().insertWithOnConflict("budgets", null, v, SQLiteDatabase.CONFLICT_REPLACE);
   }
 
-  void deleteBudget(String period, String cat) { getWritableDatabase().delete("budgets", "period=? AND category=?", a(period, cat)); }
+  void deleteBudget(String period, String cat) { getWritableDatabase().delete("budgets", "book=? AND period=? AND category=?", bk(period, cat)); }
 
   int copyBudgets(String from, String to) {
     int n = 0;
@@ -491,7 +691,7 @@ final class Db extends SQLiteOpenHelper {
 
   ArrayList<Bill> bills() {
     ArrayList<Bill> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().query("bills", new String[]{"id", "name", "amount", "kind", "due", "cycles", "paid", "anchor", "freq"}, "cycles=0 OR paid<cycles", null, null, null, "due ASC");
+    Cursor c = getReadableDatabase().query("bills", new String[]{"id", "name", "amount", "kind", "due", "cycles", "paid", "anchor", "freq"}, "book=? AND (cycles=0 OR paid<cycles)", bk(), null, null, "due ASC");
     try {
       while (c.moveToNext()) {
         Bill b = new Bill();
@@ -507,7 +707,7 @@ final class Db extends SQLiteOpenHelper {
     ContentValues v = new ContentValues();
     v.put("name", name); v.put("amount", amount); v.put("kind", kind); v.put("due", due); v.put("cycles", cycles); v.put("paid", paid); v.put("anchor", anchor);
     v.put("freq", Bill.validFreq(freq) ? freq : Bill.FREQ_MONTH);
-    if (id == 0) getWritableDatabase().insertOrThrow("bills", null, v);
+    if (id == 0) { v.put("book", book); getWritableDatabase().insertOrThrow("bills", null, v); }
     else getWritableDatabase().update("bills", v, "id=?", a(id));
   }
 
@@ -546,7 +746,7 @@ final class Db extends SQLiteOpenHelper {
 
   ArrayList<Goal> goals() {
     ArrayList<Goal> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().rawQuery("SELECT g.id,g.name,g.target,g.deadline,COALESCE((SELECT SUM(amount) FROM contributions WHERE goal_id=g.id),0),g.account FROM goals g ORDER BY g.id DESC", null);
+    Cursor c = getReadableDatabase().rawQuery("SELECT g.id,g.name,g.target,g.deadline,COALESCE((SELECT SUM(amount) FROM contributions WHERE goal_id=g.id),0),g.account FROM goals g WHERE g.book=? ORDER BY g.id DESC", bk());
     HashMap<Long, Long> bal = null;
     try {
       while (c.moveToNext()) {
@@ -574,7 +774,7 @@ final class Db extends SQLiteOpenHelper {
   void putGoal(long id, String name, long target, String deadline, long account) {
     ContentValues v = new ContentValues();
     v.put("name", name); v.put("target", target); v.put("deadline", deadline == null ? "" : deadline); v.put("account", Math.max(0, account));
-    if (id == 0) getWritableDatabase().insertOrThrow("goals", null, v);
+    if (id == 0) { v.put("book", book); getWritableDatabase().insertOrThrow("goals", null, v); }
     else getWritableDatabase().update("goals", v, "id=?", a(id));
   }
 
@@ -591,13 +791,13 @@ final class Db extends SQLiteOpenHelper {
   long saved(long goal) { return scalar("SELECT COALESCE(SUM(amount),0) FROM contributions WHERE goal_id=?", a(goal)); }
 
   /**
-   * Uang yang disisihkan untuk target: alokasi target biasa + saldo positif akun yang ditautkan ke target (5.0).
-   * Dikurangkan dari total saldo untuk mendapat "saldo tersedia".
+   * Uang di buku aktif yang disisihkan untuk target: alokasi target biasa. Akun tabungan yang ditautkan ke target
+   * adalah buku lain, jadi saldonya tidak ada di saldo buku ini (5.1) — kecuali target ditautkan ke akun ini sendiri.
+   * Dikurangkan dari saldo untuk mendapat "saldo tersedia".
    */
   long totalSaved() {
-    long s = scalar("SELECT COALESCE(SUM(c.amount),0) FROM contributions c JOIN goals g ON g.id=c.goal_id WHERE g.account=0");
-    HashSet<Long> linked = linkedAccounts(0);
-    if (!linked.isEmpty()) for (Account x : accounts(true)) if (linked.contains(x.id)) s += Math.max(0, x.balance);
+    long s = scalar("SELECT COALESCE(SUM(c.amount),0) FROM contributions c JOIN goals g ON g.id=c.goal_id WHERE g.account=0 AND g.book=?", bk());
+    if (scalar("SELECT COUNT(*) FROM goals WHERE book=? AND account=?", bk(Long.toString(book))) > 0) s += Math.max(0, total());
     return s;
   }
 
@@ -611,7 +811,7 @@ final class Db extends SQLiteOpenHelper {
 
   ArrayList<Template> templates() {
     ArrayList<Template> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().query("templates", new String[]{"id", "name", "type", "amount", "category", "note", "account"}, null, null, null, null, "id DESC");
+    Cursor c = getReadableDatabase().query("templates", new String[]{"id", "name", "type", "amount", "category", "note", "account"}, "account=?", bk(), null, null, "id DESC");
     try {
       while (c.moveToNext()) {
         Template t = new Template();
@@ -635,7 +835,7 @@ final class Db extends SQLiteOpenHelper {
     final HashMap<Long, Long> uses = new HashMap<>();
     String since = Fmt.addDays(Fmt.today(), -60);
     for (Template t : all)
-      uses.put(t.id, scalar("SELECT COUNT(*) FROM tx WHERE type=? AND category=? AND amount=? AND date>=?", a(t.type, t.cat, t.amount, since)));
+      uses.put(t.id, scalar("SELECT COUNT(*) FROM tx WHERE account=? AND type=? AND category=? AND amount=? AND date>=?", bk(a(t.type, t.cat, t.amount, since))));
     java.util.Collections.sort(all, new java.util.Comparator<Template>() {
       public int compare(Template x, Template y) { int c = Long.compare(uses.get(y.id), uses.get(x.id)); return c != 0 ? c : Long.compare(y.id, x.id); }
     });
@@ -655,7 +855,7 @@ final class Db extends SQLiteOpenHelper {
   ArrayList<Debt> debts(boolean openOnly) {
     ArrayList<Debt> out = new ArrayList<>();
     Cursor c = getReadableDatabase().query("debts", new String[]{"id", "person", "direction", "amount", "paid", "due", "note", "created"},
-      openOnly ? "paid<amount" : null, null, null, null, "CASE WHEN paid>=amount THEN 1 ELSE 0 END, CASE WHEN due='' THEN '9999' ELSE due END, id DESC");
+      openOnly ? "book=? AND paid<amount" : "book=?", bk(), null, null, "CASE WHEN paid>=amount THEN 1 ELSE 0 END, CASE WHEN due='' THEN '9999' ELSE due END, id DESC");
     try {
       while (c.moveToNext()) {
         Debt x = new Debt();
@@ -667,13 +867,13 @@ final class Db extends SQLiteOpenHelper {
     return out;
   }
 
-  long debtRemaining(int direction) { return scalar("SELECT COALESCE(SUM(amount-paid),0) FROM debts WHERE direction=? AND paid<amount", a(direction)); }
+  long debtRemaining(int direction) { return scalar("SELECT COALESCE(SUM(amount-paid),0) FROM debts WHERE book=? AND direction=? AND paid<amount", bk(Integer.toString(direction))); }
 
   void putDebt(Debt x) {
     ContentValues v = new ContentValues();
     v.put("person", x.person); v.put("direction", x.direction); v.put("amount", x.amount); v.put("paid", x.paid);
     v.put("due", x.due == null ? "" : x.due); v.put("note", x.note == null ? "" : x.note);
-    if (x.id == 0) { v.put("created", Fmt.today()); getWritableDatabase().insertOrThrow("debts", null, v); }
+    if (x.id == 0) { v.put("created", Fmt.today()); v.put("book", book); getWritableDatabase().insertOrThrow("debts", null, v); }
     else getWritableDatabase().update("debts", v, "id=?", a(x.id));
   }
 
@@ -705,7 +905,7 @@ final class Db extends SQLiteOpenHelper {
 
   ArrayList<Wish> wishes() {
     ArrayList<Wish> out = new ArrayList<>();
-    Cursor c = getReadableDatabase().query("wishes", new String[]{"id", "name", "price", "created", "ready", "status", "note"}, null, null, null, null, "status, ready, id DESC");
+    Cursor c = getReadableDatabase().query("wishes", new String[]{"id", "name", "price", "created", "ready", "status", "note"}, "book=?", bk(), null, null, "status, ready, id DESC");
     try {
       while (c.moveToNext()) {
         Wish w = new Wish();
@@ -720,7 +920,7 @@ final class Db extends SQLiteOpenHelper {
   void putWish(Wish w) {
     ContentValues v = new ContentValues();
     v.put("name", w.name); v.put("price", w.price); v.put("ready", w.ready); v.put("status", w.status); v.put("note", w.note == null ? "" : w.note);
-    if (w.id == 0) { v.put("created", Fmt.today()); getWritableDatabase().insertOrThrow("wishes", null, v); }
+    if (w.id == 0) { v.put("created", Fmt.today()); v.put("book", book); getWritableDatabase().insertOrThrow("wishes", null, v); }
     else getWritableDatabase().update("wishes", v, "id=?", a(w.id));
   }
 
@@ -728,12 +928,13 @@ final class Db extends SQLiteOpenHelper {
 
   void deleteWish(long id) { getWritableDatabase().delete("wishes", "id=?", a(id)); }
 
-  long wishSaved() { return scalar("SELECT COALESCE(SUM(price),0) FROM wishes WHERE status=2"); }
+  long wishSaved() { return scalar("SELECT COALESCE(SUM(price),0) FROM wishes WHERE book=? AND status=2", bk()); }
 
   // ---------------- Pengaturan (ikut dicadangkan) ----------------
 
+  /** Pengaturan; kunci milik buku (Books.scoped) otomatis dibaca/ditulis untuk buku aktif. */
   String setting(String key, String def) {
-    Cursor c = getReadableDatabase().rawQuery("SELECT value FROM settings WHERE key=?", a(key));
+    Cursor c = getReadableDatabase().rawQuery("SELECT value FROM settings WHERE key=?", a(Books.key(book, key)));
     try { return c.moveToFirst() ? c.getString(0) : def; } finally { c.close(); }
   }
 
@@ -744,10 +945,14 @@ final class Db extends SQLiteOpenHelper {
   boolean flag(String key, boolean def) { return settingLong(key, def ? 1 : 0) != 0; }
 
   void set(String key, Object value) {
+    setRaw(getWritableDatabase(), Books.key(book, key), value instanceof Boolean ? (((Boolean) value) ? "1" : "0") : String.valueOf(value));
+  }
+
+  private static void setRaw(SQLiteDatabase d, String key, String value) {
     ContentValues v = new ContentValues();
     v.put("key", key);
-    v.put("value", value instanceof Boolean ? (((Boolean) value) ? "1" : "0") : String.valueOf(value));
-    getWritableDatabase().insertWithOnConflict("settings", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+    v.put("value", value);
+    d.insertWithOnConflict("settings", null, v, SQLiteDatabase.CONFLICT_REPLACE);
   }
 
   // ---------------- Kotak saran: notifikasi & impor (5.0) ----------------
@@ -796,12 +1001,12 @@ final class Db extends SQLiteOpenHelper {
 
   /** Kemungkinan sudah dicatat: transaksi berjenis & bernominal sama dalam ±1 hari. */
   boolean likelyRecorded(int type, long amount, String date) {
-    return scalar("SELECT COUNT(*) FROM tx WHERE type=? AND amount=? AND date>=? AND date<=?", a(type, amount, Fmt.addDays(date, -1), Fmt.addDays(date, 1))) > 0;
+    return scalar("SELECT COUNT(*) FROM tx WHERE account=? AND type=? AND amount=? AND date>=? AND date<=?", bk(a(type, amount, Fmt.addDays(date, -1), Fmt.addDays(date, 1)))) > 0;
   }
 
   /** Transaksi berjenis, bernominal, dan bertanggal sama persis sudah ada (deteksi duplikat impor). */
   boolean hasTx(int type, long amount, String date) {
-    return scalar("SELECT COUNT(*) FROM tx WHERE type=? AND amount=? AND date=?", a(type, amount, date)) > 0;
+    return scalar("SELECT COUNT(*) FROM tx WHERE account=? AND type=? AND amount=? AND date=?", bk(a(type, amount, date))) > 0;
   }
 
   /** Kategori yang paling sering dipakai untuk catatan berisi kata kunci dari teks (mis. nama merchant); "" bila tidak ada. */
@@ -842,34 +1047,45 @@ final class Db extends SQLiteOpenHelper {
       if (!name.isEmpty()) { ContentValues v = new ContentValues(); v.put("key", "name"); v.put("value", name); d.insert("settings", null, v); }
       if (!cycle.isEmpty()) { ContentValues v = new ContentValues(); v.put("key", "cycle_day"); v.put("value", cycle); d.insert("settings", null, v); }
       if (keepCurrency && !currency.equals("IDR")) { ContentValues v = new ContentValues(); v.put("key", "currency"); v.put("value", currency); d.insert("settings", null, v); }
+      if (!keepCurrency) d.execSQL("UPDATE accounts SET currency='IDR'");
+      adoptLegacy(d);
       d.setTransactionSuccessful();
     } finally { d.endTransaction(); }
     reloaded();
   }
 
-  /** Kolom nominal per tabel yang ikut dikonversi saat mata uang diganti. */
+  /**
+   * Kolom nominal milik buku yang ikut dikonversi saat mata uang akun diganti: {tabel, kolom, syarat (argumen = id buku)}.
+   * Kotak saran (inbox) tidak dikonversi: nominalnya mengikuti notifikasi aslinya.
+   */
   static final String[][] MONEY_COLUMNS = {
-    {"tx", "amount"}, {"trash", "amount"}, {"budgets", "lim"}, {"bills", "amount"}, {"goals", "target"},
-    {"contributions", "amount"}, {"templates", "amount"}, {"debts", "amount"}, {"debts", "paid"}, {"wishes", "price"},
-    {"inbox", "amount"}
+    {"tx", "amount", "account=?"}, {"tx", "to_amount", "to_account=? AND to_amount>0"}, {"trash", "amount", "account=?"},
+    {"budgets", "lim", "book=?"}, {"bills", "amount", "book=?"}, {"goals", "target", "book=?"},
+    {"contributions", "amount", "goal_id IN (SELECT id FROM goals WHERE book=?)"}, {"templates", "amount", "account=?"},
+    {"debts", "amount", "book=?"}, {"debts", "paid", "book=?"}, {"wishes", "price", "book=?"}
   };
 
   /** Pengaturan bernilai nominal (batas kontrol). Skenario simulasi dikonversi terpisah. */
   static final String[] MONEY_SETTINGS = {"limit_month", "limit_week", "limit_day", "unusual_min", "safe_buffer"};
 
   /**
-   * Mengganti mata uang. rate = nilai 1 unit mata uang lama dalam mata uang baru (1 untuk "hanya ganti
-   * simbol": angka utama tetap, hanya digit sen yang menyesuaikan). Semua nominal dikonversi dalam satu
-   * transaksi; bila ada yang melampaui batas, tidak ada yang diubah dan pesan galat dikembalikan.
+   * Mengganti mata uang akun (buku) aktif. rate = nilai 1 unit mata uang lama dalam mata uang baru (1 untuk "hanya
+   * ganti simbol"). Semua nominal buku ini dikonversi dalam satu transaksi; transfer dengan akun lain tetap benar
+   * karena sisi akun lain disimpan terpisah (to_amount). Bila ada yang melampaui batas, tidak ada yang diubah.
    */
   String changeCurrency(String code, double rate) {
     Fmt.Currency from = Fmt.cur, to = Fmt.currency(code);
     if (!(rate > 0) || Double.isInfinite(rate)) return "Kurs tidak valid";
     SQLiteDatabase d = getWritableDatabase();
+    String[] b = bk();
     d.beginTransaction();
     try {
+      // Transfer yang nominal sisi lainnya masih "sama dengan amount" dibekukan dulu dalam mata uang lama.
+      d.execSQL("UPDATE tx SET to_amount=amount WHERE type=2 AND account=? AND to_amount=0", b);
+      d.execSQL("UPDATE tx SET to_amount=amount WHERE type=2 AND to_account=? AND to_amount=0", b);
+      d.execSQL("UPDATE trash SET to_amount=amount WHERE type=2 AND account=? AND to_amount=0", b);
       for (String[] mc : MONEY_COLUMNS) {
-        Cursor c = d.query(mc[0], new String[]{"rowid", mc[1]}, null, null, null, null, null);
+        Cursor c = d.query(mc[0], new String[]{"rowid", mc[1]}, mc[2], b, null, null, null);
         try {
           while (c.moveToNext()) {
             long v = c.getLong(1), n = Fmt.convert(v, from.dec, to.dec, rate, Fmt.MAX_AMOUNT);
@@ -887,15 +1103,27 @@ final class Db extends SQLiteOpenHelper {
         long v = settingLong(key, 0);
         if (v > 0) { long n = Fmt.convert(v, from.dec, to.dec, rate, Fmt.MAX_AMOUNT); set(key, n == Fmt.OVERFLOW ? 0 : n); }
       }
-      Cursor c = d.rawQuery("SELECT key,value FROM settings WHERE key='sim_cur' OR key='sim_ev' OR key GLOB 'sim_s[0-9]' OR key GLOB 'sim_s[0-9]e'", null);
+      String pre = Books.prefix(book);
+      Cursor c = d.rawQuery("SELECT key,value FROM settings WHERE key GLOB ?", a(pre + "sim_*"));
       ArrayList<String[]> sims = new ArrayList<>();
-      try { while (c.moveToNext()) sims.add(new String[]{c.getString(0), c.getString(1)}); } finally { c.close(); }
-      for (String[] kv : sims) set(kv[0], kv[0].endsWith("e") || kv[0].equals("sim_ev")
-        ? Simulator.convertEvents(kv[1], from.dec, to.dec, rate) : Simulator.convertInput(kv[1], from.dec, to.dec, rate));
-      if (to.code.equals("IDR")) d.delete("settings", "key='currency'", null); else set("currency", to.code);
+      try { while (c.moveToNext()) sims.add(new String[]{c.getString(0).substring(pre.length()), c.getString(1)}); } finally { c.close(); }
+      for (String[] kv : sims) {
+        String k = kv[0];
+        boolean events = k.equals("sim_ev") || k.matches("sim_s[0-9]e"), input = k.equals("sim_cur") || k.matches("sim_s[0-9]");
+        if (events || input) set(k, events ? Simulator.convertEvents(kv[1], from.dec, to.dec, rate) : Simulator.convertInput(kv[1], from.dec, to.dec, rate));
+      }
+      ContentValues cv = new ContentValues();
+      cv.put("currency", to.code);
+      d.update("accounts", cv, "id=?", b);
       d.setTransactionSuccessful();
     } finally { d.endTransaction(); }
     Fmt.setCurrency(to.code);
     return null;
+  }
+
+  /** Mengganti mata uang utama (hanya untuk Total kekayaan; tidak ada nominal yang diubah). */
+  void setBaseCurrency(String code) {
+    if (code.equals("IDR")) getWritableDatabase().delete("settings", "key='currency'", null); else set("currency", code);
+    Fmt.base = Fmt.currency(code);
   }
 }
