@@ -40,7 +40,8 @@ final class DataTools {
   static String label(Fmt.Currency c) { return c.code + " · " + c.name + " (" + c.symbol.trim() + ")"; }
 
   void currencyMenu() {
-    final Ui.Sheet s = ui.sheet("Mata uang", "Sekarang: " + label(Fmt.cur) + ". Kurs tidak diambil dari internet.");
+    Model.Account acc = db.bookAccount();
+    final Ui.Sheet s = ui.sheet("Mata uang akun " + (acc == null ? "ini" : acc.name), "Sekarang: " + label(Fmt.cur) + ". Hanya akun ini yang berubah; akun lain tetap.");
     for (final Fmt.Currency c : Fmt.CURRENCIES) {
       boolean on = c.code.equals(Fmt.cur.code);
       Fmt.Currency keep = Fmt.cur;
@@ -54,8 +55,10 @@ final class DataTools {
     s.show();
   }
 
+  /** Buku aktif punya nominal yang perlu dikonversi (transaksi, rencana, batas, simulasi). */
   private boolean hasMoneyData() {
-    for (String[] mc : Db.MONEY_COLUMNS) if (db.count(mc[0]) > 0) return true;
+    if (db.txCount() > 0 || !db.bills().isEmpty() || !db.goals().isEmpty() || !db.debts(false).isEmpty() || !db.wishes().isEmpty() || !db.templates().isEmpty()) return true;
+    if (db.scalar("SELECT COUNT(*) FROM budgets WHERE book=?", Long.toString(Db.book)) > 0) return true;
     for (String k : Db.MONEY_SETTINGS) if (db.settingLong(k, 0) > 0) return true;
     return !db.setting("sim_cur", "").isEmpty();
   }
@@ -70,9 +73,9 @@ final class DataTools {
     final Fmt.Currency from = Fmt.cur;
     if (!hasMoneyData()) { apply(to, 1); return; }
     // Kurs diminta dalam arah yang angkanya ≥ 1 agar mudah diketik (1 USD = 16.300 IDR, bukan 1 IDR = 0,00006 USD).
-    final boolean askNew = to.ref >= from.ref;
+    final boolean askNew = db.idr(to) >= db.idr(from);
     final Fmt.Currency big = askNew ? to : from, small = askNew ? from : to;
-    final double suggested = big.ref / small.ref;
+    final double suggested = db.idr(big) / db.idr(small);
 
     final Ui.Sheet s = ui.sheet("Ganti ke " + to.code, to.name + " · nominal yang sudah ada perlu disesuaikan");
     final boolean[] convert = {true};
@@ -88,7 +91,7 @@ final class DataTools {
     ui.hgap(rateRow, 8);
     rateRow.addView(ui.label(small.code, 15, ui.text));
     s.body.addView(rateRow);
-    final TextView hint = ui.text("Angka awal hanya perkiraan bawaan aplikasi, bukan kurs resmi.", 12, ui.muted);
+    final TextView hint = ui.text("Angka awal dari kurs Anda (atau perkiraan bawaan aplikasi), bukan kurs resmi.", 12, ui.muted);
     ui.pad(hint, 2, 6, 0, 0);
     s.body.addView(hint);
     final TextView preview = ui.text("", 13.5f, ui.text);
@@ -97,7 +100,7 @@ final class DataTools {
     LinearLayout.LayoutParams pp = Ui.lp(Ui.MATCH, Ui.WRAP);
     pp.topMargin = ui.dp(12);
     s.body.addView(preview, pp);
-    final TextView warn = ui.text("Semua transaksi, saldo, anggaran, tagihan, target, utang, wishlist, batas kontrol, dan skenario simulasi ikut dikonversi. Pembulatan sen bisa membuat selisih kecil. Disarankan cadangkan data dulu.", 12, ui.muted);
+    final TextView warn = ui.text("Semua transaksi, saldo, anggaran, tagihan, target, utang, wishlist, batas kontrol, dan skenario simulasi akun ini ikut dikonversi; akun lain tidak berubah. Pembulatan sen bisa membuat selisih kecil. Disarankan cadangkan data dulu.", 12, ui.muted);
     ui.pad(warn, 2, 10, 0, 0);
     s.body.addView(warn);
 
@@ -124,7 +127,7 @@ final class DataTools {
         Fmt.cur = to;
         after = conv == Fmt.OVERFLOW ? "—" : Fmt.rp(conv);
         Fmt.cur = keep;
-        preview.setText("Saldo total: " + before + "  →  " + after + (convert[0] ? "" : "\nAngka tetap sama, hanya simbol yang berubah."));
+        preview.setText("Saldo akun: " + before + "  →  " + after + (convert[0] ? "" : "\nAngka tetap sama, hanya simbol yang berubah."));
       }
     };
     rate.addTextChangedListener(new TextWatcher() {
@@ -294,8 +297,7 @@ final class DataTools {
     t.date = Fmt.validIso(x.date) ? x.date : Fmt.today();
     t.note = x.note;
     t.cat = db.guessCategory(x.type, x.note);
-    t.account = db.settingLong("default_account", 1);
-    if (db.account(t.account) == null || db.account(t.account).archived) t.account = 1;
+    t.account = Db.book;
     a.forms.tx(t, new Runnable() { public void run() { db.setInboxStatus(x.id, 1); } });
   }
 
@@ -382,8 +384,7 @@ final class DataTools {
       row.skip = row.duplicate;
     }
     final int skippedTransfers = transfers;
-    final long[] acc = {db.settingLong("default_account", 1)};
-    if (db.account(acc[0]) == null) acc[0] = 1;
+    final long[] acc = {Db.book};
     final Ui.Sheet s = ui.sheet("Impor mutasi", r.rows.size() + " baris terbaca · format: " + r.format + (r.skipped > 0 ? " · " + r.skipped + " baris dilewati" : ""));
     final TextView summary = ui.text("", 13, ui.text);
     summary.setBackground(ui.round(ui.surface2, 14));
@@ -397,6 +398,8 @@ final class DataTools {
       public void run() {
         accRow.removeAllViews();
         for (final Model.Account x : db.accounts(false)) {
+          // Nominal CSV dibaca dalam mata uang akun yang sedang dilihat; akun bermata uang lain tidak bisa dipilih.
+          if (!Db.currencyOf(x).code.equals(Fmt.cur.code)) continue;
           TextView c = ui.chip((x.icon.isEmpty() ? "" : x.icon + " ") + x.name, x.id == acc[0], ui.primary);
           ui.click(c, new Runnable() { public void run() { acc[0] = x.id; fillAcc[0].run(); } });
           LinearLayout.LayoutParams p = Ui.lp(Ui.WRAP, Ui.WRAP);
@@ -657,8 +660,8 @@ final class DataTools {
 
   private String counts() {
     StringBuilder b = new StringBuilder();
-    long tx = db.txCount();
-    b.append("• ").append(tx).append(" transaksi (saldo total ").append(a.money(db.total())).append(")\n");
+    long tx = db.txCountAll();
+    b.append("• ").append(tx).append(" transaksi di semua akun (total kekayaan ≈ ").append(a.hide ? Fmt.masked() : Fmt.rp(db.wealth(), Fmt.base)).append(")\n");
     long acc = db.scalar("SELECT COUNT(*) FROM accounts"), bills = db.scalar("SELECT COUNT(*) FROM bills"), goals = db.scalar("SELECT COUNT(*) FROM goals"),
       debts = db.scalar("SELECT COUNT(*) FROM debts"), wishes = db.scalar("SELECT COUNT(*) FROM wishes"), budgets = db.scalar("SELECT COUNT(*) FROM budgets"),
       trash = db.trashCount(), templates = db.scalar("SELECT COUNT(*) FROM templates");

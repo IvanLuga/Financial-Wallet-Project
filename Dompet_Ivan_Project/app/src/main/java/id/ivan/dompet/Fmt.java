@@ -52,6 +52,18 @@ final class Fmt {
   /** Mata uang aktif. Diatur oleh Db saat database dibuka (pengaturan "currency"); bawaan rupiah. */
   static Currency cur = CURRENCIES[0];
 
+  /** Mata uang utama (5.1): dipakai untuk "Total kekayaan" gabungan semua akun. Mata uang aktif = mata uang buku (akun) aktif. */
+  static Currency base = CURRENCIES[0];
+
+  /** Mengganti mata uang aktif sementara (mis. untuk menulis/membaca nominal akun lain); mengembalikan yang lama. */
+  static Currency swap(Currency c) { Currency old = cur; cur = c; return old; }
+
+  /** Nominal lengkap dalam mata uang tertentu tanpa mengubah mata uang aktif. */
+  static String rp(long n, Currency c) { Currency old = swap(c); try { return rp(n); } finally { cur = old; } }
+
+  /** parseAmount dalam mata uang tertentu. */
+  static long parseAmount(String s, Currency c) { Currency old = swap(c); try { return parseAmount(s); } finally { cur = old; } }
+
   static Currency currency(String code) {
     for (Currency c : CURRENCIES) if (c.code.equals(code)) return c;
     return CURRENCIES[0];

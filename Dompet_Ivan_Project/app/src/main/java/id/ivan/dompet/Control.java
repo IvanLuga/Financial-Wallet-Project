@@ -60,6 +60,7 @@ final class Control {
   /** Mengirim sekali per kunci. true jika kunci belum pernah dipakai (lalu ditandai). */
   static boolean once(Context c, String key) {
     SharedPreferences p = c.getSharedPreferences("alerts", 0);
+    key = Notifier.scope() + key;
     if (p.contains(key)) return false;
     p.edit().putString(key, Fmt.today()).apply();
     if (p.getAll().size() > 600) prune(p);

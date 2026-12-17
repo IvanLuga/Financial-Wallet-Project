@@ -44,7 +44,22 @@ public class ReminderReceiver extends BroadcastReceiver {
     if (MORNING.equals(action) || EVENING.equals(action)) {
       Db db = new Db(c);
       try {
-        if (MORNING.equals(action)) { Control.morning(c, db); AutoBackup.runIfDue(c, db); } else Control.evening(c, db);
+        db.getReadableDatabase();
+        long active = Db.book;
+        // 5.1: setiap akun adalah buku sendiri (batas, tagihan, utang terpisah), jadi dicek satu per satu.
+        java.util.ArrayList<Model.Account> books = db.accounts(false);
+        for (Model.Account x : books) {
+          try {
+            db.useBook(x.id);
+            Notifier.label = books.size() > 1 ? x.name : "";
+            if (MORNING.equals(action)) Control.morning(c, db); else Control.evening(c, db);
+          } catch (Exception ignored) {
+            // Satu buku gagal dicek tidak boleh menghentikan buku lain.
+          }
+        }
+        Notifier.label = "";
+        db.useBook(active);
+        if (MORNING.equals(action)) AutoBackup.runIfDue(c, db);
       } catch (Exception ignored) {
         // Pengecekan gagal tidak boleh membuat aplikasi crash; dicoba lagi besok.
       } finally { db.close(); }

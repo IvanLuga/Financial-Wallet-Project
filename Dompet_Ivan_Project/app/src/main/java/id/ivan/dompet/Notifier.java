@@ -67,12 +67,13 @@ final class Notifier {
     Intent open = new Intent(c, MainActivity.class)
       .putExtra("tab", tab)
       .putExtra("open", screen == null ? "" : screen)
+      .putExtra("book", Db.book)
       .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
     PendingIntent pi = PendingIntent.getActivity(c, id, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     Notification.Builder b = builder(c, channel)
       .setSmallIcon(R.drawable.ic_notif)
       .setColor(color)
-      .setContentTitle(title)
+      .setContentTitle(label.isEmpty() ? title : label + " · " + title)
       .setContentText(text)
       .setStyle(new Notification.BigTextStyle().bigText(text))
       .setContentIntent(pi)
@@ -85,5 +86,12 @@ final class Notifier {
     return true;
   }
 
-  static int id(String key) { return 1000 + (key.hashCode() & 0x3FFFFFFF) % 1_000_000; }
+  /**
+   * Buku (akun) yang sedang dicek (5.1). Kunci & id notifikasi akun utama tetap seperti versi lama; akun lain diberi
+   * awalan agar notifikasinya tidak saling menimpa. label = nama akun di judul bila ada lebih dari satu akun.
+   */
+  static String scope() { return Db.book == 1 ? "" : "b" + Db.book + "|"; }
+  static String label = "";
+
+  static int id(String key) { key = scope() + key; return 1000 + (key.hashCode() & 0x3FFFFFFF) % 1_000_000; }
 }

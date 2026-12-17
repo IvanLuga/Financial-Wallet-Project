@@ -93,7 +93,10 @@ final class Projection {
     Ctx c = new Ctx();
     c.today = Fmt.today();
     String cur = Fmt.period(c.today), cyc = Fmt.cycle(c.today);
-    c.txs = db.range(Fmt.monthStart(Fmt.addMonths(cur, full ? -25 : -7)), "9999-12-31");
+    // 5.1: transfer keluar/masuk mengubah saldo buku ini, jadi ikut diprediksi sebagai arus kas (mis. kiriman rutin).
+    HashMap<Long, String> names = new HashMap<>();
+    for (Model.Account x : db.accounts(true)) names.put(x.id, x.name);
+    c.txs = Books.flows(db.range(Fmt.monthStart(Fmt.addMonths(cur, full ? -25 : -7)), "9999-12-31"), Db.book, names);
     c.bills = db.bills();
     c.debts = db.debts(true);
     c.base = Forecast.base(c.txs, c.bills, c.today);
@@ -125,7 +128,7 @@ final class Projection {
    * dan siklus sama — dipakai beranda, kontrol, dan pengecekan notifikasi agar tidak dihitung ulang berkali-kali.
    */
   static synchronized Ctx light(Db db) {
-    String key = System.identityHashCode(db) + "|" + Fmt.today() + "|" + db.scalar("SELECT total_changes()") + "|" + Fmt.cur.code + "|" + Fmt.cycleDay;
+    String key = System.identityHashCode(db) + "|" + Db.book + "|" + Fmt.today() + "|" + db.scalar("SELECT total_changes()") + "|" + Fmt.cur.code + "|" + Fmt.cycleDay;
     if (lightCache != null && key.equals(lightKey)) return lightCache;
     lightCache = compute(db, false);
     lightKey = key;
@@ -471,7 +474,7 @@ final class Projection {
 
     // Proyeksi saldo
     LinearLayout card = ui.card(body);
-    head(card, "Proyeksi saldo tersedia", "Saldo semua akun − dana target · mulai " + a.money(c.available));
+    head(card, "Proyeksi saldo tersedia", "Saldo akun ini − dana target · mulai " + a.money(c.available));
     LinearLayout ch = ui.row();
     int[] opts = {14, 30, 60, 90};
     for (final int d : opts) {
